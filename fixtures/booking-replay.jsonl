@@ -1,0 +1,8 @@
+{"event":"arrival","requestId":"calendar-a","visitId":"visit-a","route":"GET /calendar"}
+{"event":"arrival","requestId":"calendar-b","visitId":"visit-b","route":"GET /calendar"}
+{"event":"arrival","requestId":"appointment-a","visitId":"visit-a","route":"GET /api/appointments/{id}"}
+{"event":"arrival","requestId":"appointment-b","visitId":"visit-b","route":"GET /api/appointments/{id}"}
+{"event":"response","requestId":"appointment-b","role":"customer","responseClass":"staff-appointment"}
+{"event":"response","requestId":"calendar-b"}
+{"event":"response","requestId":"appointment-a","role":"customer","responseClass":"customer-appointment"}
+{"event":"response","requestId":"calendar-a"}

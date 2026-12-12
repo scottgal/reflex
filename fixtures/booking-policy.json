@@ -1,0 +1,13 @@
+{
+  "transitions": [
+    { "from": "GET /calendar", "to": "GET /availability", "count": 900 },
+    { "from": "GET /calendar", "to": "GET /api/appointments/{id}", "count": 100 }
+  ],
+  "responses": [
+    {
+      "route": "GET /api/appointments/{id}",
+      "role": "customer",
+      "allowedClasses": ["customer-appointment"]
+    }
+  ]
+}

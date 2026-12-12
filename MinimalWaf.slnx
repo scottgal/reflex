@@ -1,0 +1,11 @@
+<Solution>
+  <Folder Name="/samples/">
+    <Project Path="samples/BookingDemo/BookingDemo.csproj" />
+  </Folder>
+  <Folder Name="/src/">
+    <Project Path="src/MinimalWaf/MinimalWaf.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Checks/Checks.csproj" />
+  </Folder>
+</Solution>
