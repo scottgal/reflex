@@ -19,7 +19,7 @@ The smoke test brings its own origin and traffic. It exercises learning, preview
 
 Reflex listens on loopback port 8090 and forwards to `http://127.0.0.1:8080` by default. Set `REFLEX_ORIGIN` to change the upstream. Only `GET /api/appointments/{id}` has a reflex.
 
-**Local experiment only.** Run behind a trusted local caller that overwrites `X-Reflex-Visit` with a unique, short-lived visit reference and `X-Reflex-Workflow` with `customer` or `dashboard`. The proxy strips both headers before forwarding. It cannot authenticate them. The booking demo cookie alone does not supply them. A browser declaration cannot establish that somebody is human.
+**Local experiment only.** By default Reflex uses the booking app's existing `booking-visit` cookie. Set `REFLEX_VISIT_COOKIE` to use another short-lived visit cookie. A digest links simultaneous requests in memory. The value is an untrusted grouping hint, never an authenticated identity. Requests without a usable cookie stay unassessed. All linked visits share one `unclassified` baseline. Reflex ignores and strips workflow headers by default.
 
 From the same working directory, run each stage separately. Stop with Ctrl+C between stages.
 
@@ -32,11 +32,30 @@ cp reflex.proposed.json reflex.json
 ```
 
 1. **Learn** on representative traffic. Each run starts fresh. When you stop, Reflex replaces `reflex.proposed.json`. Only peak counts for the first 100 distinct visits per workflow and coverage totals go to disk. Visit references stay in memory. A visit still in progress at the end contributes only the peak seen so far.
-2. **Inspect** the proposal. For example, `"peakCounts": {"1": 33, "2": 6, "5": 1}` means 40 visits, of which one had five concurrent lookups. The suggested `usualPeak` is two, the 95th percentile. Both groups need at least 20 visits. If the sample looks wrong, repeat learning. You can adjust each positive `usualPeak` before preview.
+2. **Inspect** the proposal. For example, `"peakCounts": {"1": 33, "2": 6, "5": 1}` means 40 visits, of which one had five concurrent lookups. The suggested `usualPeak` is two, the 95th percentile. Each group needs at least 20 visits. If the sample looks wrong, repeat learning. You can adjust each positive `usualPeak` before preview.
 3. **Observe** new traffic against the proposal. All requests pass through. On shutdown, check how many would have been deferred and how many lacked labels. Copy the file only when satisfied. Back up any existing approved file before replacing it.
 4. **Enable** loads only `reflex.json`. Under pressure (eight concurrent lookups), an above-baseline visit gets 429. At ten, remaining appointment requests receive 503 until capacity returns. Missing labels skip the visit check. The capacity cap still applies. Restart with `observe` to stop enforcement.
 
-The proxy reads its policy once at startup. Nothing in live traffic can overwrite the approved file. To try a later baseline repeat the process. The test fixture also supports the original no-argument launch with `REFLEX_PEAKS=fixtures/appointments.peaks` and optional `REFLEX_ENABLE=1`. Explicit commands ignore those flags.
+The proxy reads its policy once at startup. Nothing in live traffic can overwrite the approved file. To try a later baseline repeat the process. Keep the origin and grouping configuration consistent between learning and enforcement.
+
+### Try it without an ingress
+
+Start `dotnet run --project samples/BookingDemo -- serve` and run the proxy in `learn` mode. In a third terminal, issue twenty synthetic visits through the proxy.
+
+```bash
+jar=$(mktemp)
+for i in $(seq 1 20); do
+  curl -fsS -o /dev/null -c "$jar" -X POST http://127.0.0.1:8090/demo/visit
+  curl -fsS -o /dev/null -b "$jar" http://127.0.0.1:8090/api/appointments/123
+done
+rm "$jar"
+```
+
+Stop the proxy. Expect 20 unclassified visits with a peak of one each. This exercises the pipeline only. Use representative visits for real calibration.
+
+### Optional trusted grouping
+
+Set `REFLEX_TRUST_INGRESS=1` only behind an integration which overwrites `X-Reflex-Visit` and `X-Reflex-Workflow` (`customer` or `dashboard`). This replaces cookie grouping with two reviewed baselines. Both require 20 visits. The proxy cannot verify these labels itself. Relearn when switching modes. In trusted mode the original no-argument fixture launch still accepts `REFLEX_PEAKS=fixtures/appointments.peaks` and optional `REFLEX_ENABLE=1`. Explicit commands ignore those flags.
 
 ### Native size experiment
 
@@ -49,6 +68,7 @@ Apple Silicon, .NET 10.0.16, Release NativeAOT. Sizes are for the executable alo
 | Disable EventSource, Meter metrics and outbound HTTP/3 | 10,857,872 |
 | Match the single booking route directly | 9,979,248 |
 | Add live learning and JSON policy review | 10,045,728 |
+| Add cookie-based visit grouping | 10,062,256 |
 
 For a diagnostics build, add `-p:EventSourceSupport=true -p:MetricsSupport=true` to the publish command. For a size breakdown add `-p:IlcGenerateMapFile=true` and inspect `reflex-proxy.map.xml` under `obj/Release`. Symbols that name YARP account for about 146 KB in the final map. Shared framework code and inlined code cannot be attributed by that count.
 

@@ -1,8 +1,12 @@
 using System.Net;
+using System.Security.Cryptography;
+using System.Text;
 using Reflex;
 using Yarp.ReverseProxy.Forwarder;
 
-// One trusted local ingress, one fixed origin, one protected booking route.
+// A cookie links requests only. Trust workflow headers solely behind an explicit local integration.
+var trusted = Environment.GetEnvironmentVariable("REFLEX_TRUST_INGRESS") == "1";
+var cookieName = Environment.GetEnvironmentVariable("REFLEX_VISIT_COOKIE") ?? "booking-visit";
 var origin = Environment.GetEnvironmentVariable("REFLEX_ORIGIN") ?? "http://127.0.0.1:8080";
 if (!Uri.TryCreate(origin, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https")
     || uri.PathAndQuery != "/" || uri.Fragment != "" || uri.UserInfo != "")
@@ -14,13 +18,13 @@ if (args is not ([] or ["learn"] or ["observe"] or ["enable"]))
     return 2;
 }
 var mode = args.FirstOrDefault();
-var learning = mode == "learn" ? new Learning() : null;
+var learning = mode == "learn" ? new Learning(trusted) : null;
 var endpoint = new EndpointReflex();
 try
 {
     if (mode is "observe" or "enable")
-        endpoint = Learning.Load(mode == "observe" ? Learning.Proposal : Learning.Approved);
-    else if (mode is null && Environment.GetEnvironmentVariable("REFLEX_PEAKS") is { } path)
+        endpoint = Learning.Load(mode == "observe" ? Learning.Proposal : Learning.Approved, trusted);
+    else if (trusted && mode is null && Environment.GetEnvironmentVariable("REFLEX_PEAKS") is { } path)
     {
         foreach (var line in File.ReadLines(path))
         {
@@ -41,6 +45,7 @@ var enabled = endpoint.SetEnabled(mode == "enable" || (mode is null && Environme
 Console.WriteLine(learning is not null ? "Learning. Stop with Ctrl+C to save the proposal." :
     enabled ? "Reflex enabled" : "Reflex observing");
 
+Console.WriteLine(trusted ? "Grouping by trusted workflow headers" : $"Unclassified visits using cookie {cookieName}");
 var builder = WebApplication.CreateEmptyBuilder(new WebApplicationOptions());
 builder.WebHost.UseKestrelCore();
 builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 8090));
@@ -70,16 +75,7 @@ app.Run(async context =>
         await ForwardAsync(context);
         return;
     }
-    var headers = context.Request.Headers;
-    var visit = headers["X-Reflex-Visit"] is { Count: 1 } values && values[0] is { Length: > 0 and <= 128 } id
-        ? id : null;
-    Workflow? workflow = headers["X-Reflex-Workflow"].ToString() switch
-    {
-        "customer" => Workflow.Customer,
-        "dashboard" => Workflow.Dashboard,
-        _ => null
-    };
-
+    var (workflow, visit) = Identify(context.Request);
     var key = (workflow, visit);
     string? progress;
     ReflexDecision decision;
@@ -139,4 +135,25 @@ async Task ForwardAsync(HttpContext context)
     context.Request.Headers.Remove("X-Reflex-Visit");
     context.Request.Headers.Remove("X-Reflex-Workflow");
     await forwarder.SendAsync(context, origin, client);
+}
+
+(Workflow?, string?) Identify(HttpRequest request)
+{
+    if (!trusted)
+    {
+        if (!request.Cookies.TryGetValue(cookieName, out var cookie) || cookie.Length is 0 or > 1024)
+            return (null, null);
+        var digest = SHA256.HashData(Encoding.UTF8.GetBytes(cookie));
+        return (Workflow.Unclassified, Convert.ToHexString(digest));
+    }
+
+    var visit = request.Headers["X-Reflex-Visit"] is { Count: 1 } values && values[0] is { Length: > 0 and <= 128 } id
+        ? id : null;
+    Workflow? workflow = request.Headers["X-Reflex-Workflow"].ToString() switch
+    {
+        "customer" => Workflow.Customer,
+        "dashboard" => Workflow.Dashboard,
+        _ => null
+    };
+    return (workflow, visit);
 }

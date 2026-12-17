@@ -45,15 +45,19 @@ class Origin(BaseHTTPRequestHandler):
 
 def get(path, visit='A', workflow='customer'):
     conn = HTTPConnection('127.0.0.1', 8090, timeout=5)
-    conn.request('GET', path, headers={'X-Reflex-Visit': visit, 'X-Reflex-Workflow': workflow})
+    headers = {'X-Reflex-Visit': visit, 'X-Reflex-Workflow': workflow}
+    if workflow != 'unknown':
+        headers['Cookie'] = 'booking-visit=' + visit
+    conn.request('GET', path, headers=headers)
     response = conn.getresponse()
     result = response.status, response.read()
     conn.close()
     return result
 
 
-def run(enabled, mode=None, directory=None):
-    env = dict(os.environ, REFLEX_ENABLE=str(int(enabled)), REFLEX_PEAKS='fixtures/appointments.peaks',
+def run(enabled, mode=None, directory=None, trusted=True):
+    env = dict(os.environ, REFLEX_TRUST_INGRESS='1' if trusted else '0', REFLEX_VISIT_COOKIE='booking-visit',
+               REFLEX_ENABLE=str(int(enabled)), REFLEX_PEAKS='fixtures/appointments.peaks',
                REFLEX_ORIGIN=f'http://127.0.0.1:{origin.server_port}')
     command = [os.path.abspath(sys.argv[1])]
     if mode:
@@ -100,7 +104,7 @@ def run(enabled, mode=None, directory=None):
                 assert get(lookup+'3/?view=detail')[0] == (429 if enabled else 200)
                 assert get(lookup+'3/history')[0] == 200
                 assert get(lookup)[0] == 200
-                assert get(lookup+'3', 'B', 'dashboard')[0] == 200
+                assert get(lookup+'3', 'B', 'dashboard')[0] == (429 if enabled and not trusted else 200)
                 held.extend(pool.submit(get, lookup+'wait', v) for v in 'EF')
                 assert all(arrived.acquire(timeout=3) for _ in range(2))
                 assert get(lookup+'1', 'G')[0] == (503 if enabled else 200)
@@ -127,12 +131,23 @@ with Server(('127.0.0.1', 0), Origin) as origin:
         assert data['customer'] == dict(visits=20, peakCounts={'1': 19, '2': 1}, usualPeak=1)
         assert data['dashboard']['visits'] == 20 and data['unlabelledRequests'] == 1
         run(False, 'observe', folder)
-        assert subprocess.run([os.path.abspath(sys.argv[1]), 'enable'], cwd=folder, timeout=4).returncode == 2
+        assert subprocess.run([os.path.abspath(sys.argv[1]), 'enable'], cwd=folder, env=dict(os.environ, REFLEX_TRUST_INGRESS='1'), timeout=4).returncode == 2
         data['customer']['visits'] = 19
         approved.write_text(json.dumps(data))
-        assert subprocess.run([os.path.abspath(sys.argv[1]), 'enable'], cwd=folder, timeout=4).returncode == 2
+        assert subprocess.run([os.path.abspath(sys.argv[1]), 'enable'], cwd=folder, env=dict(os.environ, REFLEX_TRUST_INGRESS='1'), timeout=4).returncode == 2
         approved.write_text(candidate.read_text())
         run(True, 'enable', folder)
         assert approved.read_bytes() == candidate.read_bytes()
+    with tempfile.TemporaryDirectory() as folder:
+        run(False, 'learn', folder, trusted=False)
+        candidate = Path(folder, 'reflex.proposed.json')
+        data = json.loads(candidate.read_text())
+        assert 'private-' not in candidate.read_text()
+        assert 'customer' not in data and 'dashboard' not in data
+        assert data['unclassified'] == dict(visits=20, peakCounts={'1': 19, '2': 1}, usualPeak=1)
+        assert data['unlabelledRequests'] == 1
+        Path(folder, 'reflex.json').write_text(candidate.read_text())
+        run(False, 'observe', folder, trusted=False)
+        run(True, 'enable', folder, trusted=False)
     origin.shutdown()
 print('Passed native forwarding, shadow, active, dashboard and recovery checks.')

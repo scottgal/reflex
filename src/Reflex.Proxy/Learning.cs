@@ -2,13 +2,14 @@ using System.Text.Json;
 using Reflex;
 
 // One calibration run for the one route protected by this proxy. Only counts leave memory.
-internal sealed class Learning
+internal sealed class Learning(bool trusted)
 {
     public const string Proposal = "reflex.proposed.json";
     public const string Approved = "reflex.json";
     private const string Route = "GET /api/appointments/{id}";
-    private readonly Dictionary<string, int> _customers = new();
-    private readonly Dictionary<string, int> _dashboards = new();
+    private readonly Dictionary<Workflow, Dictionary<string, int>> _groups = trusted
+        ? new() { [Workflow.Customer] = new(), [Workflow.Dashboard] = new() }
+        : new() { [Workflow.Unclassified] = new() };
     private int _unlabelled;
     private int _overflow;
 
@@ -17,12 +18,12 @@ internal sealed class Learning
     {
         if (visit is null || workflow is null)
         {
-            return ++_unlabelled == 1
-                ? "Unlabelled traffic excluded. Check X-Reflex-Visit and X-Reflex-Workflow on the local ingress."
-                : null;
+            if (++_unlabelled != 1) return null;
+            return trusted ? "Missing trusted visit or workflow. Skipping."
+                : "Missing visit cookie. Start a visit in the app before requesting appointments.";
         }
 
-        var visits = workflow == Workflow.Customer ? _customers : _dashboards;
+        var visits = _groups[workflow.Value];
         if (visits.TryGetValue(visit, out var peak))
             visits[visit] = Math.Max(peak, concurrency);
         else if (visits.Count < EndpointReflex.Window)
@@ -44,8 +45,8 @@ internal sealed class Learning
         {
             json.WriteStartObject();
             json.WriteString("endpoint", Route);
-            WriteGroup(json, "customer", _customers);
-            WriteGroup(json, "dashboard", _dashboards);
+            foreach (var (group, visits) in _groups)
+                WriteGroup(json, group.ToString().ToLowerInvariant(), visits);
             json.WriteNumber("unlabelledRequests", _unlabelled);
             json.WriteNumber("outsideSampleRequests", _overflow);
             json.WriteEndObject();
@@ -54,8 +55,8 @@ internal sealed class Learning
         File.WriteAllBytes(temp, buffer.ToArray());
         File.Move(temp, Proposal, overwrite: true);
         Console.WriteLine($"Saved {Proposal}. Unlabelled requests: {_unlabelled}. Outside sample: {_overflow}.");
-        if (_customers.Count < EndpointReflex.Minimum || _dashboards.Count < EndpointReflex.Minimum)
-            Console.WriteLine($"Need {EndpointReflex.Minimum} distinct visits per workflow. Check trusted ingress labels and repeat learn.");
+        if (_groups.Values.Any(v => v.Count < EndpointReflex.Minimum))
+            Console.WriteLine($"Need {EndpointReflex.Minimum} distinct visits per workflow. Repeat learn with enough traffic.");
         else
             Console.WriteLine("Next: reflex-proxy observe. Review the distribution before copying the proposal to reflex.json.");
     }
@@ -76,14 +77,17 @@ internal sealed class Learning
         Console.WriteLine($"{name}: {peaks.Length} visits, usual peak {limit?.ToString() ?? "unknown"}");
     }
 
-    public static EndpointReflex Load(string path)
+    public static EndpointReflex Load(string path, bool trusted)
     {
         if (!File.Exists(path)) throw new FormatException($"Missing {path}.");
         using var data = JsonDocument.Parse(File.ReadAllBytes(path));
         var root = data.RootElement;
         if (root.GetProperty("endpoint").GetString() != Route)
             throw new FormatException($"Expected {Route}.");
-        return EndpointReflex.FromReviewedLimits(Read("customer"), Read("dashboard"));
+        if (root.TryGetProperty("unclassified", out _) == trusted)
+            throw new FormatException("Grouping differs from the learning run. Check REFLEX_TRUST_INGRESS.");
+        return trusted ? EndpointReflex.FromReviewedLimits(Read("customer"), Read("dashboard"))
+            : EndpointReflex.FromUnclassifiedLimit(Read("unclassified"));
 
         int Read(string group)
         {
