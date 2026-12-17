@@ -3,7 +3,8 @@
     <Project Path="samples/BookingDemo/BookingDemo.csproj" />
   </Folder>
   <Folder Name="/src/">
-    <Project Path="src/MinimalWaf/MinimalWaf.csproj" />
+    <Project Path="src/Reflex.Proxy/Reflex.Proxy.csproj" />
+    <Project Path="src/Reflex/Reflex.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Checks/Checks.csproj" />

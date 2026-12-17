@@ -1,15 +1,77 @@
 using System.Net;
 using System.Threading.Channels;
 using BookingDemo;
-using MinimalWaf;
+using Reflex;
 
 const string Calendar = "GET /calendar";
 const string Appointment = "GET /api/appointments/{id}";
 
+CheckOperation();
+CheckReflex();
 CheckReplay();
 CheckVisitBoundaries();
 await CheckLiveAppAsync();
-Console.WriteLine("Passed replay, visit boundaries, and the live out-of-order booking check.");
+Console.WriteLine("Passed reflex, replay, visit boundaries, and the live out-of-order booking check.");
+
+void CheckOperation()
+{
+    foreach (var next in new[] { "A", "B" })
+    {
+        var operation = new OperationCheck();
+        Check(operation.Record("A", AppFact.AccessDenied) == OperationFinding.None, "Denial is ordinary.");
+        Check(operation.Record(next, AppFact.RestrictedResultPrepared) == OperationFinding.Withhold &&
+              operation.DeniedOn == "A", "Tie the result to the original denial.");
+        Check(operation.Record(next, AppFact.RestrictedResultSent) == OperationFinding.Investigate,
+            "Cannot retract a sent result.");
+        Check(new OperationCheck().Record(next, AppFact.RestrictedResultPrepared) == OperationFinding.None,
+            "Another operation in the same request has independent state.");
+    }
+    Check(EdgeObservation.VerifiedBot(false, "true") is null &&
+          EdgeObservation.VerifiedBot(true, null) is null &&
+          EdgeObservation.VerifiedBot(true, "true,false") is null &&
+          EdgeObservation.VerifiedBot(true, "false") is false &&
+          EdgeObservation.VerifiedBot(true, "true") is true, "Separate edge evidence from declared UA.");
+}
+
+void CheckReflex()
+{
+    using var data = File.OpenRead(BookingScenario.Fixture("crawler-user-agents.json"));
+    var agents = new CrawlerDeclarations(data);
+    const string listed = "Googlebot/2.1 (+http://www.google.com/bot.html)";
+    Check(agents.Match(listed) == DeclaredFamily.ListedCrawler && agents.Match(listed + " extra") == DeclaredFamily.Other
+        && agents.Match(null) == DeclaredFamily.Other, "Only exact declarations match.");
+    var policy = ReflexDemo.Learn();
+    const Workflow customer = Workflow.Customer;
+    const DeclaredFamily desktop = DeclaredFamily.Desktop;
+    Check(policy.Decide(customer, desktop, 2, true).Action == ReflexAction.WouldDefer, "Default to shadow.");
+    Check(policy.SetEnabled(true), "Both groups have enough observations.");
+    Check(policy.Decide(customer, desktop, 1, true) == new ReflexDecision(ReflexAction.Observe, 2, 2),
+        "The second request fits the reviewed customer peak.");
+    Check(policy.Decide(customer, DeclaredFamily.Mobile, 1, true) == new ReflexDecision(ReflexAction.Observe, 2, 1),
+        "A narrower declared group must not cause a deferral.");
+    foreach (var family in Enum.GetValues<DeclaredFamily>())
+        Check(policy.Decide(customer, family, 2, true).Action == ReflexAction.Defer, "Busy burst.");
+    Check(policy.Decide(customer, desktop, 2, false).Action == ReflexAction.Review, "Pressure cleared.");
+    Check(policy.Decide(Workflow.Dashboard, desktop, 2, true).Action == ReflexAction.Observe, "Dashboard.");
+    Check(policy.Decide(customer, desktop, null, true).Action == ReflexAction.Unassessed, "Missing visit.");
+    Check(policy.Decide(null, desktop, 2, true).Action == ReflexAction.Unassessed, "Unknown workflow.");
+    for (var i = 0; i < 1000; i++) policy.Decide(customer, desktop, 50, true);
+    Check(policy.Snapshot(customer).Length == 40 && policy.Decide(customer, desktop, 2, true).UsualPeak == 2,
+        "Traffic cannot label itself as normal.");
+    var other = new EndpointReflex();
+    for (var i = 0; i < 19; i++) other.LearnConfirmed(new(customer, desktop, 1));
+    Check(!other.SetEnabled(true) && other.Decide(customer, desktop, 2, true).Action == ReflexAction.Unassessed,
+        "Separate cold endpoint.");
+    other.LearnConfirmed(new(customer, desktop, 1));
+    Check(!other.SetEnabled(true), "Missing dashboard baseline.");
+    for (var i = 0; i < 100; i++) policy.LearnConfirmed(new(customer, DeclaredFamily.Mobile, 3));
+    Check(policy.Snapshot(customer).Length == 100 &&
+          policy.Decide(customer, desktop, 2, true) == new ReflexDecision(ReflexAction.Observe, 3, null),
+        "Reviewed visits update the active baseline and expire stale family evidence.");
+    Check(policy.Decide(customer, desktop, 3, true).Action == ReflexAction.Defer, "Still enabled.");
+    policy.SetEnabled(false);
+    Check(policy.Decide(customer, desktop, 3, true).Action == ReflexAction.WouldDefer, "Back to shadow.");
+}
 
 void CheckReplay()
 {

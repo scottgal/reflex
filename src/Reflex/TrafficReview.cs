@@ -1,4 +1,4 @@
-namespace MinimalWaf;
+namespace Reflex;
 
 /// <summary>Counts route pairs on arrival and evaluates trusted outcomes on completion.</summary>
 public sealed class TrafficReview

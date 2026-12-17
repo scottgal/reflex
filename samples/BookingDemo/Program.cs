@@ -1,8 +1,14 @@
 using BookingDemo;
-using MinimalWaf;
+using Reflex;
 
 try
 {
+    if (args is ["reflex"] or ["reflex", "--enable"] or ["reflex", "--enable", _])
+    {
+        ReflexDemo.Run(args.Length >= 2, args.Length == 3 ? args[2] : null);
+        return 0;
+    }
+
     if (args.Length == 1 && args[0] == "serve")
     {
         var review = BookingScenario.CreateReview();
@@ -18,7 +24,7 @@ try
         return 0;
     }
 
-    Console.Error.WriteLine("Usage: BookingDemo serve | replay [file.jsonl]");
+    Console.Error.WriteLine("Usage: BookingDemo serve | reflex [--enable [crawler-list.json]] | replay [file.jsonl]");
     return 2;
 }
 catch (Exception ex) when (ex is IOException or FormatException or System.Text.Json.JsonException or ArgumentException)

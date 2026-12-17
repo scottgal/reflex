@@ -1,4 +1,4 @@
-namespace MinimalWaf;
+namespace Reflex;
 
 public sealed record ReviewedTransition(string From, string To, long Count);
 
