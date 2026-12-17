@@ -1,17 +1,19 @@
 # Would I enable this reflex?
 
-Start with one endpoint and the work you want to preserve. Here a customer should still be able to open an appointment while a dashboard refreshes. Check the rate summary first. The IP budget can cause 429 and the appointment or global budget can cause 503. The separate concurrency summary counts visit deferrals (429) and a full appointment pool (503). Preview assigns each refusal to the first limit hit. Use the headline total across all routes. An above-peak lookup is an observation and may still be served.
+Run [discovery.py](discovery.py) first to verify discovery without any route configuration. Compare the observed methods, paths and response types with what your app serves. Check for routes incorrectly merged or split, missing traffic, and shared client IPs. Review rare routes before deciding which ones have enough evidence.
+
+For the worked booking example, start with one endpoint and the work you want to preserve. Here a customer should still be able to open an appointment while a dashboard refreshes. Check the rate summary first. The IP budget can cause 429 and the appointment or global budget can cause 503. The separate concurrency summary counts visit deferrals (429) and a full appointment pool (503). Preview assigns each refusal to the first limit hit. Use the headline total across all routes. An above-peak lookup is an observation and may still be served.
 
 ## 1. Does the sample represent the site?
 
-Run `learn` over reviewed traffic. Count one peak per linked visit in each workflow. These are synthetic acceptance fixtures from [the loopback test](proxy.py), not recommended limits.
+The example uses trusted workflow labels. Run `learn` over reviewed traffic. Count one peak per linked visit in each workflow. These are synthetic acceptance fixtures from [the loopback test](proxy.py), not recommended limits.
 
 | Workflow | Visits | Peak histogram (peak × visits) | Median | p95 | Max | Above p95 |
 |---|---:|---|---:|---:|---:|---:|
 | Customer | 40 | 1 × 33, 2 × 6, 5 × 1 | 1 | 2 | 5 | 1 |
 | Dashboard | 20 | 4 × 12, 6 × 8 | 4 | 6 | 6 | 0 |
 
-Check the number of unlabelled and outside-sample **requests** too. The first 100 linked visits per group could all come from a quiet period. Compare a second window containing a rush, a scheduled refresh and the latest client release. Keep a label for the deployment and capture period alongside the reviewed file. The proxy currently checks the route and grouping mode only.
+Check the number of unlabelled and outside-sample **requests** too. The first 100 linked visits per group could all come from a quiet period. Compare a second window containing a rush, a scheduled refresh and the latest client release. Keep a label for the deployment and capture period alongside the reviewed file. The proxy checks the origin and grouping mode. It cannot identify an application release.
 
 Twenty visits lets the software compute a proposal. A single extra busy visit can still move the 19th ordered value. A pooled cookie sample cannot distinguish a human from a machine. If a mixed distribution hides a real workflow difference, establish reliable app labels before splitting it.
 

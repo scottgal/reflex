@@ -19,7 +19,7 @@ def evaluate(get, arrived, release):
             held.extend((f'background-{i}-{n}', 'customer') for n in range(row['others']))
             release.clear()
             try:
-                work = [pool.submit(get, path+'wait', key, kind) for key, kind in held]
+                work = [pool.submit(get, path+'99999', key, kind) for key, kind in held]
                 assert all(arrived.acquire(timeout=3) for _ in work)
                 target = path+str(1000+i)
                 status, body = get(target, visit, group)

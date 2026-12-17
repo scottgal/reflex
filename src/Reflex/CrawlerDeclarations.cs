@@ -2,6 +2,8 @@ using System.Text.Json;
 
 namespace Reflex;
 
+public enum DeclaredFamily { Other, Desktop, Mobile, ListedCrawler }
+
 /// <summary>Offline example strings only. A match is a declaration, never a verified identity.</summary>
 public sealed class CrawlerDeclarations
 {

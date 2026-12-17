@@ -1,23 +1,20 @@
 using System.Net;
-using System.Security.Cryptography;
-using System.Text;
 using Reflex;
 using Yarp.ReverseProxy.Forwarder;
 
 if (args is ["--help"] or ["-h"] or ["help"])
 {
     Console.WriteLine("""
-        Reflex | GET /api/appointments/{id}
+        Reflex | Discover your app's routes and preview traffic limits.
         Run reflex-proxy to learn, or preview an existing policy. Stop with Ctrl+C.
-        No traffic is refused unless enforcement is explicitly enabled.
 
-        learn     Collect a fresh sample and save reflex.proposed.json on shutdown.
-        observe   Preview the proposal, or the approved policy if there is no proposal.
+        learn     Discover routes and collect concurrency samples.
+        observe   Preview the proposal or fall back to the approved policy.
         approve   Save the reviewed proposal as reflex.json and exit.
-        enable    Serve with reflex.json. Stop and restart without arguments to preview.
+        enable    Enforce reflex.json. Restart without arguments to preview.
 
         http://127.0.0.1:8090 forwards to REFLEX_ORIGIN (default http://127.0.0.1:8080).
-        Set REFLEX_VISIT_COOKIE to the app's visit cookie (default booking-visit).
+        Default grouping uses client IP. REFLEX_VISIT_COOKIE selects a visit cookie.
         """);
     return 0;
 }
@@ -27,226 +24,217 @@ if (args is not ([] or ["learn"] or ["observe"] or ["approve"] or ["enable"]))
     return 2;
 }
 
-// A cookie links requests only. Trust workflow headers solely behind an explicit local integration.
 var trusted = Environment.GetEnvironmentVariable("REFLEX_TRUST_INGRESS") == "1";
-var cookieName = Environment.GetEnvironmentVariable("REFLEX_VISIT_COOKIE") ?? "booking-visit";
+var cookie = Environment.GetEnvironmentVariable("REFLEX_VISIT_COOKIE");
 var origin = Environment.GetEnvironmentVariable("REFLEX_ORIGIN") ?? "http://127.0.0.1:8080";
 if (!Uri.TryCreate(origin, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https")
-    || uri.PathAndQuery != "/" || uri.Fragment != "" || uri.UserInfo != "")
+    || uri.PathAndQuery != "/" || uri.Fragment != "" || uri.UserInfo != "" || uri.IsLoopback && uri.Port == 8090)
 {
-    Console.Error.WriteLine("Set REFLEX_ORIGIN to an HTTP(S) origin, e.g. http://127.0.0.1:8080.");
+    Console.Error.WriteLine("Set REFLEX_ORIGIN to an HTTP(S) origin other than the proxy itself.");
     return 2;
 }
-
+origin = uri.GetLeftPart(UriPartial.Authority);
+var byIp = !trusted && string.IsNullOrWhiteSpace(cookie);
+var grouping = trusted ? "ingress" : byIp ? "ip" : "cookie:" + cookie;
 var preview = File.Exists(Learning.Proposal) ? Learning.Proposal : Learning.Approved;
-var fixture = trusted && args.Length == 0 ? Environment.GetEnvironmentVariable("REFLEX_PEAKS") : null;
-var mode = args.FirstOrDefault() ?? (fixture != null ? "fixture" : File.Exists(preview) ? "observe" : "learn");
-var limits = new RateLimits();
-var learning = mode == "learn" ? new Learning(trusted, limits) : null;
-var endpoint = new EndpointReflex();
+var mode = args.FirstOrDefault() ?? (File.Exists(preview) ? "observe" : "learn");
+var policy = new Learning(origin, grouping);
+var learning = mode == "learn";
+var enabled = mode == "enable";
 try
 {
+    if (!learning) policy.Load(enabled ? Learning.Approved : mode == "approve" ? Learning.Proposal : preview, mode == "approve");
     if (mode == "approve")
     {
-        Learning.Load(Learning.Proposal, trusted, approve: true);
         Console.WriteLine("Approved reflex.json. Run reflex-proxy enable to enforce it.");
         return 0;
-    }
-    if (mode is "observe" or "enable")
-        (endpoint, limits) = Learning.Load(mode == "observe" ? preview : Learning.Approved, trusted);
-    else if (fixture != null)
-    {
-        foreach (var line in File.ReadLines(fixture))
-        {
-            var fields = line.Split('|');
-            if (fields.Length != 3) throw new FormatException("Expected Workflow|Family|Peak");
-            endpoint.LearnConfirmed(new(Enum.Parse<Workflow>(fields[0]),
-                Enum.Parse<DeclaredFamily>(fields[1]), int.Parse(fields[2])));
-        }
     }
 }
 catch (Exception ex) when (ex is IOException or FormatException or InvalidOperationException or
     UnauthorizedAccessException or System.Text.Json.JsonException or KeyNotFoundException or ArgumentException or OverflowException)
 {
     Console.Error.WriteLine($"Cannot start {mode}. {ex.Message}");
-    if (mode == "enable" && File.Exists(Learning.Proposal))
-        Console.Error.WriteLine("Preview with reflex-proxy observe, then run reflex-proxy approve if satisfied.");
-    else
-        Console.Error.WriteLine("Check your policy or collect a new sample with reflex-proxy learn.");
+    Console.Error.WriteLine("Check the policy or run reflex-proxy learn.");
     return 2;
 }
-var enabled = endpoint.SetEnabled(mode == "enable" || (mode == "fixture" && Environment.GetEnvironmentVariable("REFLEX_ENABLE") == "1"));
-Console.WriteLine($"Reflex | http://127.0.0.1:8090 -> {origin} | GET /api/appointments/{{id}}");
-Console.WriteLine(trusted ? "Grouping by trusted workflow headers." : $"Linking visits with the {cookieName} cookie.");
-Console.WriteLine(mode switch
-{
-    "learn" => $"Learning. Send traffic through port 8090. Stop with Ctrl+C after {EndpointReflex.Minimum}+ visits per group.",
-    "observe" => $"Previewing {preview}. All traffic passes. Stop with Ctrl+C for the impact summary.",
-    "enable" => "Enforcing reflex.json. Stop with Ctrl+C and restart without arguments to preview.",
-    _ => enabled ? "Fixture enforcement enabled." : "Observing fixture traffic."
-});
 
+var limits = policy.Limits;
 var rates = new RequestRates(limits);
 var hits = new long[4];
-Console.WriteLine($"Requests/second: {limits.PerIp} per IP, {limits.Appointments} appointments, {limits.Global} global.");
+Console.WriteLine($"Reflex | http://127.0.0.1:8090 -> {origin} | grouping: {grouping}");
+Console.WriteLine(mode switch
+{
+    "learn" => $"Learning. Use your app through port 8090. Stop with Ctrl+C to see the inventory. Need {EndpointBaseline.Minimum} samples per group.",
+    "observe" => $"Previewing {preview}. Stop with Ctrl+C for the impact summary.",
+    _ => "Enforcing reflex.json. Stop and restart without arguments to preview."
+});
+Console.WriteLine($"Requests/second: {limits.PerIp} per IP, {limits.PerEndpoint} per endpoint by default, {limits.Global} global.");
 if (!trusted) Console.WriteLine("Loopback peers share an IP budget. Forwarded IP headers are ignored.");
+if (learning) Console.WriteLine("Route names are saved locally. Use synthetic traffic if paths contain private data.");
 var builder = WebApplication.CreateEmptyBuilder(new WebApplicationOptions());
 builder.WebHost.UseKestrelCore();
-builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 8090));
+builder.WebHost.ConfigureKestrel(options =>
+{
+    options.Listen(IPAddress.Loopback, 8090);
+    options.AddServerHeader = false;
+    options.Limits.MaxConcurrentConnections = 256;
+    options.Limits.MaxConcurrentUpgradedConnections = 0;
+});
 builder.Services.AddHttpForwarder();
 var app = builder.Build();
 var forwarder = app.Services.GetRequiredService<IHttpForwarder>();
 using var client = new HttpMessageInvoker(new SocketsHttpHandler
 {
-    UseProxy = false,
-    UseCookies = false,
-    AllowAutoRedirect = false,
-    AutomaticDecompression = DecompressionMethods.None
+    UseProxy = false, UseCookies = false, AllowAutoRedirect = false,
+    AutomaticDecompression = DecompressionMethods.None,
+    ConnectTimeout = TimeSpan.FromSeconds(5),
+    PooledConnectionLifetime = TimeSpan.FromMinutes(5)
 });
-
+var config = new ForwarderRequestConfig { ActivityTimeout = TimeSpan.FromSeconds(60) };
 var gate = new Lock();
-var deferred = 0L;
-var capacity = 0L;
-var unassessed = 0L;
-var checkedRequests = 0L;
-var abovePeak = 0L;
-var visits = new Dictionary<(Workflow?, string?), int>();
-var busy = 0;
+long deferred = 0, capacity = 0, failures = 0;
 app.Run(async context =>
 {
-    var appointment = HttpMethods.IsGet(context.Request.Method) &&
-        context.Request.Path.StartsWithSegments("/api/appointments", out var rest) && OneSegment(rest.Value);
+    var request = context.Request;
+    if (request.Host.Host != "127.0.0.1" && !string.Equals(request.Host.Host, "localhost", StringComparison.OrdinalIgnoreCase) || HttpMethods.IsConnect(request.Method) ||
+        request.Headers.ContainsKey("Upgrade"))
+    {
+        context.Response.StatusCode = 400;
+        return;
+    }
+    var route = Discovery.Route(request);
     var address = context.Connection.RemoteIpAddress ?? IPAddress.None;
-    if (trusted && context.Request.Headers["X-Reflex-Client-IP"] is { Count: 1 } ips &&
-        IPAddress.TryParse(ips[0], out var clientIp))
-        address = clientIp;
-    context.Request.Headers.Remove("X-Reflex-Client-IP");
-    var hit = rates.Check(address, appointment);
+    if (trusted && request.Headers["X-Reflex-Client-IP"] is { Count: 1 } ips && IPAddress.TryParse(ips[0], out var ip))
+        address = ip;
+    RouteState? state = null;
+    lock (gate)
+    {
+        if (route != null && !policy.Routes.TryGetValue(route, out state) && learning && policy.Routes.Count < Discovery.MaxRoutes)
+            policy.Routes.Add(route, state = new RouteState());
+        if (state is null) policy.Skipped++;
+        else state.Requests++;
+    }
+    var hit = rates.Check(address, route, state?.Rate);
     if (hit != RateLimitHit.None)
     {
         Interlocked.Increment(ref hits[(int)hit]);
         if (enabled)
         {
-            context.Response.StatusCode = hit == RateLimitHit.Ip ? 429 : 503;
-            context.Response.Headers.RetryAfter = "1";
+            Refuse(context, hit == RateLimitHit.Ip);
             return;
         }
     }
 
-    if (!appointment)
+    GroupState? group = null;
+    string? key = null, sampleKey = null;
+    var concurrent = 0;
+    var forwarded = false;
+    if (state != null)
     {
-        await ForwardAsync(context);
-        return;
-    }
-    var (workflow, visit) = Identify(context.Request);
-    var key = (workflow, visit);
-    string? progress;
-    ReflexDecision decision;
-    lock (gate)
-    {
-        var active = visit is null ? 0 : visits.GetValueOrDefault(key);
-        progress = learning?.Record(workflow, visit, active + 1);
-        decision = endpoint.Decide(workflow, DeclaredFamily.Other, visit is null ? null : active, busy >= 8);
-        checkedRequests++;
-        if (decision.Action == ReflexAction.Unassessed) unassessed++;
-        if (decision.Action is ReflexAction.Review or ReflexAction.WouldDefer or ReflexAction.Defer) abovePeak++;
-
-        // Preview and enforcement share precedence. A request can incur at most one refusal.
-        var defer = decision.Action is ReflexAction.WouldDefer or ReflexAction.Defer;
-        if (hit == RateLimitHit.None)
+        var identity = Identify(request, address);
+        key = identity.Key;
+        lock (gate)
         {
-            if (defer) deferred++;
-            else if (busy >= 10) capacity++;
-        }
-        if (!enabled || (!defer && busy < 10))
-        {
-            busy++;
-            if (visit is not null) visits[key] = active + 1;
-        }
-        else
-        {
-            context.Response.StatusCode = defer ? 429 : 503;
-            context.Response.Headers.RetryAfter = "1";
-            return;
+            if (key != null && !state.Groups.TryGetValue(identity.Group, out group) && learning &&
+                state.Groups.Count < Discovery.MaxGroups)
+                state.Groups.Add(identity.Group, group = new GroupState());
+            var active = group?.Active.GetValueOrDefault(key!) ?? 0;
+            var above = group?.Limit is int peak && active >= peak;
+            if (group?.Limit != null) state.Assessed++;
+            if (above) state.Above++;
+            var defer = above && state.Busy >= state.Pressure;
+            if (hit == RateLimitHit.None && !learning && state.Groups.Count > 0 && (defer || state.Busy >= state.Capacity))
+            {
+                if (defer) deferred++;
+                else capacity++;
+                state.Refused++;
+                if (enabled)
+                {
+                    Refuse(context, defer);
+                    return;
+                }
+            }
+            state.Busy++;
+            if (group is null) state.Unlinked++;
+            else
+            {
+                sampleKey = group.Enter(key!, active, learning && byIp);
+                concurrent = active + 1;
+            }
         }
     }
-
     try
     {
-        await ForwardAsync(context);
+        var headers = request.Headers;
+        foreach (var name in headers.Keys.Where(IsForwardingHeader).ToArray()) headers.Remove(name);
+        request.Host = new HostString(uri.Authority);
+        var error = await forwarder.SendAsync(context, origin, client, config, HttpTransformer.Empty);
+        forwarded = error == ForwarderError.None;
+        if (!forwarded) Interlocked.Increment(ref failures);
     }
     finally
     {
-        lock (gate)
+        if (state != null)
         {
-            busy--;
-            if (visit is not null && --visits[key] == 0) visits.Remove(key);
+            var kind = forwarded ? Discovery.Kind(context.Response) : "forwardingError";
+            lock (gate)
+            {
+                state.Busy--;
+                group?.Leave(key!);
+                if (learning && group != null && forwarded && context.Response.StatusCode is >= 200 and < 300
+                    && !group.Record(sampleKey!, concurrent)) state.OutsideSample++;
+                state.Responses[kind] = state.Responses.GetValueOrDefault(kind) + 1;
+            }
         }
-        if (progress is not null) Console.WriteLine(progress);
     }
 });
 await app.RunAsync();
 var sample = rates.Snapshot();
-var rateHits = hits[1] + hits[2] + hits[3];
-var refused = learning is null ? rateHits + deferred + capacity : rateHits;
-var scope = learning is null ? "" : " (rates only during learning)";
-Console.WriteLine($"{(enabled ? "Refused" : "Would refuse")} {refused} of {sample.Requests} requests{scope}.");
-Console.WriteLine($"Peak arrivals / limit in one second: IP {(sample.IpSampleLimited ? "at least " : "")}{sample.PeakIp}/{limits.PerIp}, appointments {sample.PeakAppointments}/{limits.Appointments}, global {sample.PeakGlobal}/{limits.Global}.");
-Console.WriteLine($"{(enabled ? "Actual" : "Preview")} rate limits: {hits[1]} IP (429), {hits[2]} appointments (503), {hits[3]} global (503).");
-if (learning is not null)
+var refused = hits[1] + hits[2] + hits[3] + deferred + capacity;
+Console.WriteLine($"{(enabled ? "Refused" : "Would refuse")} {refused} of {sample.Requests} requests{(learning ? " (rates only during learning)" : "")}.");
+Console.WriteLine($"Peak arrivals in one second: IP {(sample.IpSampleLimited ? "at least " : "")}{sample.PeakIp}/{limits.PerIp}, busiest endpoint {sample.PeakEndpoint}, global {sample.PeakGlobal}/{limits.Global}.");
+Console.WriteLine($"{(enabled ? "Actual" : "Preview")} rate limits: {hits[1]} IP (429), {hits[2]} endpoint (503), {hits[3]} global (503). Forwarding errors: {failures}.");
+if (learning)
 {
-    try { learning.Finish(); }
+    try { policy.Finish(); }
     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
     {
-        Console.Error.WriteLine($"Could not save {Learning.Proposal} in {Environment.CurrentDirectory}. {ex.Message}");
+        Console.Error.WriteLine($"Could not save discovery. {ex.Message}");
         return 2;
     }
 }
 else
 {
-    Console.WriteLine($"GET /api/appointments/{{id}}: {checkedRequests} requests, {checkedRequests - unassessed} assessed, {abovePeak} above peak.");
-    Console.WriteLine($"{(enabled ? "Actual" : "Preview")} concurrency limits: 429: {deferred}, 503: {capacity}.");
-    if (checkedRequests == unassessed)
-        Console.WriteLine("No assessed lookups. Check the appointment route and visit grouping before enabling.");
-    else if (mode == "observe" && preview == Learning.Proposal)
+    Console.WriteLine($"{(enabled ? "Actual" : "Preview")} concurrency limits: 429: {deferred}, 503: {capacity}. Outside inventory: {policy.Skipped}.");
+    foreach (var (name, state) in policy.Routes.Where(r => r.Value.Requests > 0).OrderByDescending(r => r.Value.Refused).Take(10))
+        Console.WriteLine($"{name}: {state.Requests} requests, {state.Assessed} assessed, {state.Above} above peak, {state.Refused} concurrency refusals.");
+    if (!enabled && policy.Routes.Values.All(x => x.Assessed == 0))
+        Console.WriteLine("No assessed traffic. Check grouping and route coverage before enabling.");
+    else if (!enabled && preview == Learning.Proposal)
         Console.WriteLine("If the impact is acceptable, run reflex-proxy approve, then reflex-proxy enable.");
 }
 return 0;
 
-// The booking route accepts one non-empty ID and an optional trailing slash.
-static bool OneSegment(string? remainder)
+static bool IsForwardingHeader(string name) => name.Equals("Forwarded", StringComparison.OrdinalIgnoreCase)
+    || name.StartsWith("X-Forwarded-", StringComparison.OrdinalIgnoreCase)
+    || name.StartsWith("X-Reflex-", StringComparison.OrdinalIgnoreCase)
+    || name.Equals("X-Real-IP", StringComparison.OrdinalIgnoreCase);
+
+static void Refuse(HttpContext context, bool perClient)
 {
-    var id = remainder.AsSpan();
-    if (id.Length < 2) return false;
-    id = id[1..];
-    if (id[^1] == '/') id = id[..^1];
-    return !id.IsEmpty && !id.Contains('/');
+    context.Response.StatusCode = perClient ? 429 : 503;
+    context.Response.Headers.RetryAfter = "1";
 }
 
-async Task ForwardAsync(HttpContext context)
+(string Group, string? Key) Identify(HttpRequest request, IPAddress address)
 {
-    context.Request.Headers.Remove("X-Reflex-Visit");
-    context.Request.Headers.Remove("X-Reflex-Workflow");
-    await forwarder.SendAsync(context, origin, client);
-}
-
-(Workflow?, string?) Identify(HttpRequest request)
-{
+    if (byIp) return ("all", address.ToString());
     if (!trusted)
-    {
-        if (!request.Cookies.TryGetValue(cookieName, out var cookie) || cookie.Length is 0 or > 1024)
-            return (null, null);
-        var digest = SHA256.HashData(Encoding.UTF8.GetBytes(cookie));
-        return (Workflow.Unclassified, Convert.ToHexString(digest));
-    }
-
-    var visit = request.Headers["X-Reflex-Visit"] is { Count: 1 } values && values[0] is { Length: > 0 and <= 128 } id
-        ? id : null;
-    Workflow? workflow = request.Headers["X-Reflex-Workflow"].ToString() switch
-    {
-        "customer" => Workflow.Customer,
-        "dashboard" => Workflow.Dashboard,
-        _ => null
-    };
-    return (workflow, visit);
+        return ("all", request.Cookies.TryGetValue(cookie!, out var value) && value.Length is > 0 and <= 1024
+            ? Discovery.Digest(value) : null);
+    var label = request.Headers["X-Reflex-Workflow"].ToString();
+    if (label.Length is 0 or > 48 || !label.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_'))
+        return ("", null);
+    return (label, request.Headers["X-Reflex-Visit"] is { Count: 1 } values && values[0] is { Length: > 0 and <= 128 } id
+        ? Discovery.Digest(id) : null);
 }

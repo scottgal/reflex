@@ -1,0 +1,134 @@
+"""Black-box discovery through the published proxy, with no route list or visit cookie."""
+from contextlib import contextmanager
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+
+class Site(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.headers.get('Host') != f'127.0.0.1:{self.server.server_port}' or any(
+                h.lower().startswith(('forwarded', 'x-forwarded-', 'x-reflex-', 'x-real-ip')) for h in self.headers):
+            self.send_error(400)
+            return
+        self.send_response(404 if self.path == '/missing' else 200)
+        content = 'text/html; charset=utf-8'
+        if self.path.startswith('/data/'):
+            content = 'application/vnd.example+json'
+        elif self.path == '/bundle':
+            content = 'text/css'
+        elif self.path == '/logo':
+            content = 'image/svg+xml'
+        self.send_header('Content-Type', content)
+        self.end_headers()
+        self.wfile.write(b'{}')
+
+    do_POST = do_GET
+
+    def log_message(self, *args):
+        pass
+
+
+def request(path, method='GET', host=None):
+    conn = HTTPConnection('127.0.0.1', 8090, timeout=4)
+    headers = {'X-Forwarded-For': '192.0.2.1', 'X-Reflex-Visit': 'private', 'Forwarded': 'for=example'}
+    if host:
+        headers['Host'] = host
+    conn.request(method, path, headers=headers)
+    response = conn.getresponse()
+    response.read()
+    conn.close()
+    return response.status
+
+
+@contextmanager
+def running(*args):
+    process = subprocess.Popen([exe, *args], cwd=root, env=env, stdout=subprocess.PIPE, text=True)
+    try:
+        for _ in range(100):
+            assert process.poll() is None
+            try:
+                assert request('/') == 200
+                break
+            except ConnectionRefusedError:
+                time.sleep(.05)
+        else:
+            raise RuntimeError('Proxy did not start')
+        yield
+    finally:
+        process.terminate()
+        output, _ = process.communicate(timeout=5)
+        assert process.returncode == 0, output
+        print(output)
+
+
+def command(*args, expected=0):
+    result = subprocess.run([exe, *args], cwd=root, env=env, timeout=5, capture_output=True, text=True)
+    assert result.returncode == expected, result.stderr
+
+
+exe = str(Path(sys.argv[1]).resolve())
+with ThreadingHTTPServer(('127.0.0.1', 0), Site) as site, tempfile.TemporaryDirectory() as temp:
+    threading.Thread(target=site.serve_forever, daemon=True).start()
+    root = Path(temp)
+    env = {k: v for k, v in os.environ.items() if not k.startswith('REFLEX_')}
+    env['REFLEX_ORIGIN'] = f'http://127.0.0.1:{site.server_port}'
+    proposal = root / 'reflex.proposed.json'
+    with running():
+        assert request('/', host='unrelated.invalid') == 400
+        assert request('/bundle') == request('/logo') == 200
+        for n in range(20):
+            assert request('/missing') == 404
+    early = json.loads((root / 'reflex.inventory.json').read_text())['routes']
+    assert early['GET /missing']['responses'] == {'error': 20}
+    assert early['GET /missing']['groups']['all']['samples'] == 0
+    assert not proposal.exists()
+    with running():
+        for n in range(20):
+            assert request('/docs/start?draft=secret') == 200
+            assert request(f'/data/{n}') == 200
+            assert request(f'/data/{n}', 'POST') == 200
+        assert request('/bundle') == request('/logo') == 200
+        assert request('/data/123e4567-e89b-12d3-a456-426614174000') == 200
+    raw = proposal.read_text()
+    assert 'secret' not in raw and 'private' not in raw
+    data = json.loads(raw)
+    routes = data['routes']
+    assert routes['GET /docs/start']['responses'] == {'page': 20}
+    assert routes['GET /data/{id}']['responses'] == {'json': 21}
+    assert routes['POST /data/{id}']['groups']['all']['samples'] == 20
+    for asset in ['/logo', '/bundle']:
+        assert routes['GET ' + asset]['responses'] == {'resource': 1}
+        assert routes['GET ' + asset]['groups']['all']['usualPeak'] is None
+    proposal.write_text(raw.replace('"perIp":', '"perIp": 1, "perIp":'))
+    command('approve', expected=2)
+    assert not (root / 'reflex.json').exists()
+    entry = routes['GET /data/{id}']
+    for invalid in [{'rate': 0}, {'pressure': 10}, {'ratte': 1}]:
+        routes['GET /data/{id}'] = {**entry, **invalid}
+        proposal.write_text(json.dumps(data))
+        command('approve', expected=2)
+    routes['GET /data/{id}'] = entry
+    entry['rate'] = 1
+    proposal.write_text(json.dumps(data))
+    command('approve')
+    with running('enable'):
+        assert request('/data/2') == 200
+        assert request('/data/3') == 503
+        assert request('/data/3', 'POST') == request('/docs/start') == request('/new') == 200
+    env.update(REFLEX_PEAKS='obsolete', REFLEX_ENABLE='1')
+    with running():
+        assert request('/data/2') == request('/data/3') == 200
+    env['REFLEX_ORIGIN'] = 'http://127.0.0.1:8081'
+    command('enable', expected=2)
+    env['REFLEX_ORIGIN'] = 'http://localhost:8090'
+    command('learn', expected=2)
+    site.shutdown()
+print('Passed independent discovery, policy isolation, forwarding and startup checks.')

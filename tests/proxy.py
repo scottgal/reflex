@@ -51,7 +51,7 @@ class Origin(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == '/api/appointments/123':
             bdf_arrivals.release()
-        if self.path.endswith('/wait') or self.headers.get('X-Test-Hold') == '1':
+        if self.path.endswith('/99999') or self.headers.get('X-Test-Hold') == '1':
             arrived.release()
             release.wait(25)
         assert 'X-Reflex-Visit' not in self.headers
@@ -65,7 +65,7 @@ class Origin(BaseHTTPRequestHandler):
 
 def get(path, visit='A', workflow='customer', hold=False):
     conn = HTTPConnection('127.0.0.1', 8090, timeout=5)
-    headers = {'X-Reflex-Visit': visit, 'X-Reflex-Workflow': workflow}
+    headers = {} if workflow == 'unknown' else {'X-Reflex-Visit': visit, 'X-Reflex-Workflow': workflow}
     if hold:
         headers['X-Test-Hold'] = '1'
     if workflow != 'unknown':
@@ -80,17 +80,17 @@ def get(path, visit='A', workflow='customer', hold=False):
 def rates(folder, policy):
     # A fresh proxy for each case starts with empty one-second counters.
     exe = os.path.abspath(sys.argv[1])
-    env = dict(os.environ, REFLEX_ORIGIN=f'http://127.0.0.1:{origin.server_port}', REFLEX_TRUST_INGRESS='0')
+    env = dict(os.environ, REFLEX_VISIT_COOKIE='booking-visit', REFLEX_ORIGIN=f'http://127.0.0.1:{origin.server_port}', REFLEX_TRUST_INGRESS='0')
     route = '/api/appointments/1234'
     for mode, key, path, expected in [
         ('observe', 'perIp', '/calendar', 200),
-        ('observe', 'appointments', route, 200),
+        ('observe', 'perEndpoint', route, 200),
         ('enable', 'perIp', '/calendar', 429),
-        ('enable', 'appointments', route, 503),
+        ('enable', 'perEndpoint', route, 503),
         ('enable', 'global', '/calendar', 503)
     ]:
         data = json.loads(policy)
-        overlap = mode == 'observe' and key == 'appointments'
+        overlap = mode == 'observe' and key == 'perEndpoint'
         data['requestsPerSecond'][key] = 8 if overlap else 1
         name = 'reflex.proposed.json' if mode == 'observe' else 'reflex.json'
         Path(folder, name).write_text(json.dumps(data))
@@ -119,7 +119,7 @@ def rates(folder, policy):
                     assert all(f.result()[0] == 200 for f in held)
             else:
                 assert get(path, 'another-visit')[0] == expected
-            if key == 'appointments':
+            if key == 'perEndpoint':
                 assert get('/calendar')[0] == 200
         finally:
             process.terminate()
@@ -127,10 +127,10 @@ def rates(folder, policy):
         assert process.returncode == 0
         if overlap:
             assert 'Would refuse 1 of 11 requests.' in output, output
-            assert 'appointments 9/8' in output and '1 appointments (503)' in output
+            assert 'busiest endpoint 9' in output and '1 endpoint (503)' in output
             assert 'Preview concurrency limits: 429: 0, 503: 0.' in output
             continue
-        total = 3 if key == 'appointments' else 2
+        total = 3 if key == 'perEndpoint' else 2
         label = 'Would refuse' if mode == 'observe' else 'Refused'
         assert f'{label} 1 of {total} requests.' in output, output
         assert f'global {total}/' in output, output
@@ -179,7 +179,7 @@ def run(enabled, mode=None, directory=None, trusted=True, trial=False):
                         visit = f'private-{index}'
                         release.clear()
                         try:
-                            pending = [pool.submit(get, lookup+'wait', visit, group) for _ in range(peak)]
+                            pending = [pool.submit(get, lookup+'99999', visit, group) for _ in range(peak)]
                             assert all(arrived.acquire(timeout=3) for _ in pending)
                         finally:
                             release.set()
@@ -197,7 +197,7 @@ def run(enabled, mode=None, directory=None, trusted=True, trial=False):
         release.clear()
         with ThreadPoolExecutor(10) as pool:
             try:
-                held = [pool.submit(get, lookup+'wait', v) for v in 'AABBCCDD']
+                held = [pool.submit(get, lookup+'99999', v) for v in 'AABBCCDD']
                 assert all(arrived.acquire(timeout=3) for _ in held)
                 if not trusted:
                     replay(f'{mode} under pressure', 429 if enabled else 200)
@@ -206,7 +206,7 @@ def run(enabled, mode=None, directory=None, trusted=True, trial=False):
                 assert get(lookup+'3/history')[0] == 200
                 assert get(lookup)[0] == 200
                 assert get(lookup+'3', 'B', 'dashboard')[0] == (429 if enabled and not trusted else 200)
-                held.extend(pool.submit(get, lookup+'wait', v) for v in 'EF')
+                held.extend(pool.submit(get, lookup+'99999', v) for v in 'EF')
                 assert all(arrived.acquire(timeout=3) for _ in range(2))
                 if not trusted:
                     replay(f'{mode} full, busy visit', 429 if enabled else 200)
@@ -233,20 +233,20 @@ def run(enabled, mode=None, directory=None, trusted=True, trial=False):
 
 with Server(('127.0.0.1', 0), Origin) as origin:
     threading.Thread(target=origin.serve_forever, daemon=True).start()
-    run(False)
-    run(True)
+    os.environ.update(REFLEX_ORIGIN=f'http://127.0.0.1:{origin.server_port}', REFLEX_VISIT_COOKIE='booking-visit')
+    route = 'GET /api/appointments/{id}'
     with tempfile.TemporaryDirectory() as folder:
         candidate = Path(folder, 'reflex.proposed.json')
         approved = Path(folder, 'reflex.json')
         run(False, 'learn', folder)
         assert 'private-' not in candidate.read_text() and not approved.exists()
         data = json.loads(candidate.read_text())
-        assert data['customer'] == dict(visits=40, peakCounts={'1': 33, '2': 6, '5': 1}, usualPeak=2)
-        assert data['dashboard'] == dict(visits=20, peakCounts={'4': 12, '6': 8}, usualPeak=6)
-        assert data['unlabelledRequests'] == 1
+        assert data['routes'][route]['groups']['customer'] == dict(samples=40, peakCounts={'1': 33, '2': 6, '5': 1}, usualPeak=2)
+        assert data['routes'][route]['groups']['dashboard'] == dict(samples=20, peakCounts={'4': 12, '6': 8}, usualPeak=6)
+        assert data['routes'][route]['requests'] > 20
         run(False, 'observe', folder)
         assert subprocess.run([os.path.abspath(sys.argv[1]), 'enable'], cwd=folder, env=dict(os.environ, REFLEX_TRUST_INGRESS='1'), timeout=4).returncode == 2
-        data['customer']['visits'] = 19
+        data['routes'][route]['groups']['customer']['samples'] = 19
         approved.write_text(json.dumps(data))
         assert subprocess.run([os.path.abspath(sys.argv[1]), 'enable'], cwd=folder, env=dict(os.environ, REFLEX_TRUST_INGRESS='1'), timeout=4).returncode == 2
         approved.write_text(candidate.read_text())
@@ -258,7 +258,7 @@ with Server(('127.0.0.1', 0), Origin) as origin:
             assert run(False, 'observe', folder, trial=True) == [200]*8
             assert run(True, 'enable', folder, trial=True) == [200, 200, 200, 429, 200, 503, 429, 429]
             alternative = json.loads(candidate.read_text())
-            alternative['customer']['usualPeak'] = 3
+            alternative['routes'][route]['groups']['customer']['usualPeak'] = 3
             approved.write_text(json.dumps(alternative))
             assert run(True, 'enable', folder, trial=True) == [200, 200, 200, 200, 200, 503, 200, 429]
             assert candidate.read_text() != approved.read_text()
@@ -268,8 +268,8 @@ with Server(('127.0.0.1', 0), Origin) as origin:
         data = json.loads(candidate.read_text())
         assert 'private-' not in candidate.read_text()
         assert 'customer' not in data and 'dashboard' not in data
-        assert data['unclassified'] == dict(visits=20, peakCounts={'1': 19, '2': 1}, usualPeak=1)
-        assert data['unlabelledRequests'] == 1
+        assert data['routes'][route]['groups']['all'] == dict(samples=20, peakCounts={'1': 19, '2': 1}, usualPeak=1)
+        assert data['routes'][route]['requests'] > 20
         env = dict(os.environ, REFLEX_TRUST_INGRESS='0')
         exe = os.path.abspath(sys.argv[1])
         assert 'approve' in subprocess.check_output([exe, '--help'], text=True)
@@ -299,10 +299,10 @@ with Server(('127.0.0.1', 0), Origin) as origin:
         finally:
             process.terminate()
             out, _ = process.communicate(timeout=5)
-        assert 'No files changed' in out
+        assert 'No policy changed' in out
         assert candidate.read_bytes() == approved.read_bytes() == original
         run(True, 'enable', folder, trusted=False)
-        assert data['requestsPerSecond'] == {'perIp': 60, 'appointments': 120, 'global': 300}
+        assert data['requestsPerSecond'] == {'perIp': 60, 'perEndpoint': 120, 'global': 300}
         rates(folder, original)
     origin.shutdown()
 print('Passed native forwarding, shadow, active, dashboard and recovery checks.')

@@ -22,27 +22,27 @@ void CheckRates()
     var first = IPAddress.Loopback;
     var second = IPAddress.Parse("192.0.2.2");
     var third = IPAddress.Parse("192.0.2.3");
-    Check(rates.Check(first, true) == RateLimitHit.None && rates.Check(first, true) == RateLimitHit.None,
+    Check(rates.Check(first, "GET /one") == RateLimitHit.None && rates.Check(first, "GET /one") == RateLimitHit.None,
         "Allow the exact IP budget.");
-    Check(rates.Check(first.MapToIPv6(), false) == RateLimitHit.Ip, "Share an IP across routes and formats.");
-    Check(rates.Check(second, true) == RateLimitHit.None, "A refusal must leave room for another client.");
-    Check(rates.Check(third, true) == RateLimitHit.Appointments, "Endpoint limit spans visits.");
-    Check(rates.Check(third, false) == RateLimitHit.None, "Calendar remains available.");
-    Check(rates.Check(second, false) == RateLimitHit.Global, "Global rate includes calendar.");
+    Check(rates.Check(first.MapToIPv6(), null) == RateLimitHit.Ip, "Share an IP across routes and formats.");
+    Check(rates.Check(second, "GET /one") == RateLimitHit.None, "A refusal must leave room for another client.");
+    Check(rates.Check(third, "GET /one") == RateLimitHit.Endpoint, "Endpoint limit spans visits.");
+    Check(rates.Check(third, "POST /two") == RateLimitHit.None, "Calendar remains available.");
+    Check(rates.Check(second, null) == RateLimitHit.Global, "Global rate includes calendar.");
     clock.Advance(TimeSpan.FromSeconds(1));
-    Check(rates.Check(first, true) == RateLimitHit.None, "New window resets all three limits.");
+    Check(rates.Check(first, "GET /one") == RateLimitHit.None, "New window resets all three limits.");
     Check(rates.Snapshot() == new RateSnapshot(8, 3, 4, 7, false),
         "Keep arrival peaks across windows, including refusals.");
     var bounded = new RequestRates(new RateLimits(2, 1, 2), clock);
-    bounded.Check(first, true);
-    bounded.Check(second, true);
-    Check(bounded.Check(third, false) == RateLimitHit.None && bounded.Snapshot().IpSampleLimited,
+    bounded.Check(first, "GET /one");
+    bounded.Check(second, "GET /one");
+    Check(bounded.Check(third, "POST /two") == RateLimitHit.None && bounded.Snapshot().IpSampleLimited,
         "A full measurement sample must not interfere with admission.");
     var parallel = new RequestRates(new RateLimits(10, 10, 10), clock);
     var admitted = 0;
     Parallel.For(0, 100, _ =>
     {
-        if (parallel.Check(first, true) == RateLimitHit.None) Interlocked.Increment(ref admitted);
+        if (parallel.Check(first, "GET /one") == RateLimitHit.None) Interlocked.Increment(ref admitted);
     });
     Check(parallel.Snapshot() == new RateSnapshot(100, 100, 100, 100, false), "Count simultaneous arrivals.");
     Check(admitted == 10, "Concurrent checks must not overspend a window.");

@@ -1,6 +1,6 @@
 using Reflex;
 using static Reflex.DeclaredFamily;
-using static Reflex.Workflow;
+using static BookingDemo.Workflow;
 
 namespace BookingDemo;
 

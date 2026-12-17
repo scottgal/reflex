@@ -1,0 +1,18 @@
+# Scope and release checks
+
+Reflex is an HTTP experiment for a controlled local environment. Keep it on loopback. Use an upstream you control and an operator-owned working directory. The experimental proxy provides admission decisions. Your application remains responsible for authentication, authorisation, content validation and safe retries.
+
+## What to check before a run
+
+- The listener accepts localhost and 127.0.0.1 host names. Any local process can contact it. Keep trusted ingress off on shared hosts. Do not point it at privileged services. Configure an origin that cannot route back to Reflex.
+- Only use test data during initial discovery. Inventory, policies and console output include route names. Ordinary slugs may contain private information. Query strings, raw IPs, visit values and bodies are excluded from the inventory. The upstream still receives application requests, including their credentials. Keep these files out of source control and clear them when finished.
+- Paths are heuristics. Reflex preserves case, ignores a trailing slash and groups decimal IDs, standard dashed GUIDs and some hex strings. Other unusual segments get a short hash. Distinct operations can collapse and related slugs can remain separate. Compare the inventory with the application's routing table.
+- Discovery retains up to 512 routes, eight groups each and 100 samples per group. Oversized or ambiguous paths can miss endpoint checks. IP and global limits still apply. Review the untracked count. High-cardinality traffic can crowd out useful examples. Review separate representative windows before enabling.
+- A 2xx response can still be undesirable. A successful request's concurrency includes other outstanding requests, even ones which later fail. The first sample can be biased. Live enforcement does not retrain the policy.
+- Limits are local to a process. Fixed windows allow bursts near boundaries. Shared IPs can group unrelated clients. Preview cannot simulate all subsequent retries or measure customer intent. Refusals include a one-second retry hint. A client should retry only where appropriate for that operation.
+- The proxy forwards to a fixed origin, strips common forwarding and internal labels, and sets the origin Host. It does not rewrite redirects, cookie domains or absolute links. HTTP upgrades and CONNECT are unsupported. The host limits simultaneous connections to 256 and uses a 60-second forwarding inactivity timeout. Learning and preview still apply these host restrictions.
+- Review logs and sample policies before sharing. Report concerns privately to the maintainer with synthetic reproductions. Keep customer records, cookies and private deployment details out of public issues.
+
+## Before publishing a revision
+
+From a clean checkout run the README checks and `dotnet list Reflex.slnx package --vulnerable --include-transitive`. Check the runtime embedded in the native binary separately. Rebuild for runtime fixes. Review tracked files and Git history for secrets. Check the third-party notices in `fixtures`. A successful synthetic replay establishes only the tested behaviour.

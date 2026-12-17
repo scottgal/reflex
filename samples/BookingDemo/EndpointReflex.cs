@@ -1,7 +1,9 @@
-namespace Reflex;
+using Reflex;
+using static Reflex.EndpointBaseline;
 
-public enum Workflow { Customer, Dashboard, Unclassified }
-public enum DeclaredFamily { Other, Desktop, Mobile, ListedCrawler }
+namespace BookingDemo;
+
+public enum Workflow { Customer, Dashboard }
 public enum ReflexAction { Unassessed, Observe, Review, WouldDefer, Defer }
 public readonly record struct ReflexDecision(ReflexAction Action, int? UsualPeak = null, int? DeclaredPeak = null);
 public readonly record struct VisitPeak(Workflow Workflow, DeclaredFamily Family, int Peak);
@@ -9,30 +11,6 @@ public readonly record struct VisitPeak(Workflow Workflow, DeclaredFamily Family
 // One instance per endpoint. The example's two workflows come from the app, never a header.
 public sealed class EndpointReflex
 {
-    public const int Minimum = 20;
-    public const int Window = 100;
-
-    public static int? UsualPeak(ReadOnlySpan<int> sortedPeaks) =>
-        sortedPeaks.Length < Minimum ? null : sortedPeaks[(int)Math.Ceiling(0.95 * sortedPeaks.Length) - 1];
-
-    public static EndpointReflex FromUnclassifiedLimit(int peak)
-    {
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(peak);
-        var endpoint = new EndpointReflex();
-        endpoint._limits[(Workflow.Unclassified, null)] = peak;
-        return endpoint;
-    }
-
-    public static EndpointReflex FromReviewedLimits(int customer, int dashboard)
-    {
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(customer);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(dashboard);
-        var endpoint = new EndpointReflex();
-        endpoint._limits[(Workflow.Customer, null)] = customer;
-        endpoint._limits[(Workflow.Dashboard, null)] = dashboard;
-        return endpoint;
-    }
-
     private readonly Lock _gate = new();
     private readonly Dictionary<Workflow, Queue<VisitPeak>> _history = new();
     private volatile Dictionary<(Workflow, DeclaredFamily?), int> _limits = new();
@@ -77,8 +55,8 @@ public sealed class EndpointReflex
     {
         lock (_gate)
         {
-            _enabled = enabled && (_limits.ContainsKey((Workflow.Unclassified, null)) ||
-                (_limits.ContainsKey((Workflow.Customer, null)) && _limits.ContainsKey((Workflow.Dashboard, null))));
+            _enabled = enabled && _limits.ContainsKey((Workflow.Customer, null)) &&
+                _limits.ContainsKey((Workflow.Dashboard, null));
             return _enabled;
         }
     }

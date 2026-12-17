@@ -5,9 +5,17 @@
 *.user
 .DS_Store
 
-/reflex.json
-/reflex.proposed.json*
+reflex.json
+reflex.proposed.json*
 
 __pycache__/
-/reflex.json.tmp
-/reflex.json.previous
+reflex.json.tmp
+reflex.json.previous
+
+reflex.inventory.json
+reflex*.json.*.tmp
+
+.env
+.env.*
+*.pfx
+*.key
