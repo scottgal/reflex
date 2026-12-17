@@ -35,7 +35,21 @@ Reflex checks them in that order, including requests without a visit cookie. **C
 
 Each of the first 100 distinct visits per group contributes its highest simultaneous lookup count seen during learning. For example, `"peakCounts": {"1": 33, "2": 6, "5": 1}` gives a suggested `usualPeak` of two at the 95th percentile. Check that the sample represents your users before accepting or editing that value.
 
-With eight lookups already running, an above-peak visit gets 429. At ten, other lookups get 503 until capacity returns. Preview reports rate and concurrency decisions separately. A forwarded request can appear in both counts. [Review the baseline and customer impact](tests/REVIEW.md) before enabling.
+With eight lookups already running, an above-peak visit gets 429. At ten, other lookups get 503 until capacity returns. Preview counts each request once, giving rate limits precedence over concurrency. For example, a synthetic run reported the following.
+
+```text
+Would refuse 13 of 35 requests.
+Peak arrivals / limit in one second: IP 23/60, appointments 19/120, global 23/300.
+Preview rate limits: 0 IP (429), 0 appointments (503), 0 global (503).
+GET /api/appointments/{id}: 30 requests, 30 assessed, 13 above peak.
+Preview concurrency limits: 429: 9, 503: 4.
+```
+
+Here all three rates stayed below their limits. Raising them would have made no difference. Nine requests exceeded the visit allowance under pressure and four hit the capacity cap. Preview forwards everything, so actual concurrency can change under enforcement.
+
+Peaks include refused arrivals. If the number of distinct IPs in one window exceeds the global budget, Reflex reports the busiest IP peak as a lower bound. No addresses are written to the proposal.
+
+[Review the baseline and customer impact](tests/REVIEW.md) before enabling.
 
 ### Try it without an ingress
 
@@ -81,6 +95,7 @@ Apple Silicon, .NET 10.0.16, Release NativeAOT. Sizes are for the executable alo
 | Add cookie-based visit grouping | 10,062,256 |
 | Report both refusal reasons | 10,062,272 |
 | Guided setup and starter rate limits | 10,078,800 |
+| Peak arrivals and single refusal total | 10,095,360 |
 
 For a diagnostics build, add `-p:EventSourceSupport=true -p:MetricsSupport=true` to the publish command. For a size breakdown add `-p:IlcGenerateMapFile=true` and inspect `reflex-proxy.map.xml` under `obj/Release`. Symbols that name YARP account for about 146 KB in the final map. Shared framework code and inlined code cannot be attributed by that count.
 

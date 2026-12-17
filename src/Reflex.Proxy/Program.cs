@@ -153,8 +153,11 @@ app.Run(async context =>
 
         // Preview and enforcement share precedence. A request can incur at most one refusal.
         var defer = decision.Action is ReflexAction.WouldDefer or ReflexAction.Defer;
-        if (defer) deferred++;
-        else if (busy >= 10) capacity++;
+        if (hit == RateLimitHit.None)
+        {
+            if (defer) deferred++;
+            else if (busy >= 10) capacity++;
+        }
         if (!enabled || (!defer && busy < 10))
         {
             busy++;
@@ -183,6 +186,12 @@ app.Run(async context =>
     }
 });
 await app.RunAsync();
+var sample = rates.Snapshot();
+var rateHits = hits[1] + hits[2] + hits[3];
+var refused = learning is null ? rateHits + deferred + capacity : rateHits;
+var scope = learning is null ? "" : " (rates only during learning)";
+Console.WriteLine($"{(enabled ? "Refused" : "Would refuse")} {refused} of {sample.Requests} requests{scope}.");
+Console.WriteLine($"Peak arrivals / limit in one second: IP {(sample.IpSampleLimited ? "at least " : "")}{sample.PeakIp}/{limits.PerIp}, appointments {sample.PeakAppointments}/{limits.Appointments}, global {sample.PeakGlobal}/{limits.Global}.");
 Console.WriteLine($"{(enabled ? "Actual" : "Preview")} rate limits: {hits[1]} IP (429), {hits[2]} appointments (503), {hits[3]} global (503).");
 if (learning is not null)
 {

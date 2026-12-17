@@ -84,12 +84,14 @@ def rates(folder, policy):
     route = '/api/appointments/1234'
     for mode, key, path, expected in [
         ('observe', 'perIp', '/calendar', 200),
+        ('observe', 'appointments', route, 200),
         ('enable', 'perIp', '/calendar', 429),
         ('enable', 'appointments', route, 503),
         ('enable', 'global', '/calendar', 503)
     ]:
         data = json.loads(policy)
-        data['requestsPerSecond'][key] = 1
+        overlap = mode == 'observe' and key == 'appointments'
+        data['requestsPerSecond'][key] = 8 if overlap else 1
         name = 'reflex.proposed.json' if mode == 'observe' else 'reflex.json'
         Path(folder, name).write_text(json.dumps(data))
         process = subprocess.Popen([exe, mode], cwd=folder, env=env, stdout=subprocess.PIPE, text=True)
@@ -97,21 +99,43 @@ def rates(folder, policy):
             for _ in range(100):
                 assert process.poll() is None
                 try:
-                    first = get(path)[0]
+                    first = get('/calendar' if overlap else path)[0]
                     break
                 except ConnectionRefusedError:
                     time.sleep(.05)
             else:
                 raise RuntimeError('Proxy did not start')
             assert first == 200
-            assert get(path, 'another-visit')[0] == expected
+            if overlap:
+                release.clear()
+                with ThreadPoolExecutor(8) as pool:
+                    try:
+                        held = [pool.submit(get, route, v, 'customer', True) for v in 'ABCDEFGH']
+                        assert all(arrived.acquire(timeout=3) for _ in held)
+                        # The ninth lookup exceeds both the endpoint rate and visit peak.
+                        assert get(route, 'A')[0] == 200
+                    finally:
+                        release.set()
+                    assert all(f.result()[0] == 200 for f in held)
+            else:
+                assert get(path, 'another-visit')[0] == expected
             if key == 'appointments':
                 assert get('/calendar')[0] == 200
         finally:
             process.terminate()
             output, _ = process.communicate(timeout=5)
         assert process.returncode == 0
+        if overlap:
+            assert 'Would refuse 1 of 11 requests.' in output, output
+            assert 'appointments 9/8' in output and '1 appointments (503)' in output
+            assert 'Preview concurrency limits: 429: 0, 503: 0.' in output
+            continue
+        total = 3 if key == 'appointments' else 2
+        label = 'Would refuse' if mode == 'observe' else 'Refused'
+        assert f'{label} 1 of {total} requests.' in output, output
+        assert f'global {total}/' in output, output
         if mode == 'observe':
+            assert 'IP 2/1' in output
             assert 'Preview rate limits: 1 IP' in output
     print('Passed IP, appointment and global rate checks.')
 

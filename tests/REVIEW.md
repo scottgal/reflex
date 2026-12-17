@@ -1,6 +1,6 @@
 # Would I enable this reflex?
 
-Start with one endpoint and the work you want to preserve. Here a customer should still be able to open an appointment while a dashboard refreshes. Check the rate summary first. The IP budget can cause 429 and the appointment or global budget can cause 503. The separate concurrency summary counts visit deferrals (429) and a full appointment pool (503). Preview forwards every request so both summaries can include the same lookup. Do not add them together.
+Start with one endpoint and the work you want to preserve. Here a customer should still be able to open an appointment while a dashboard refreshes. Check the rate summary first. The IP budget can cause 429 and the appointment or global budget can cause 503. The separate concurrency summary counts visit deferrals (429) and a full appointment pool (503). Preview assigns each refusal to the first limit hit. Use the headline total across all routes. An above-peak lookup is an observation and may still be served.
 
 ## 1. Does the sample represent the site?
 

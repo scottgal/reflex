@@ -31,12 +31,20 @@ void CheckRates()
     Check(rates.Check(second, false) == RateLimitHit.Global, "Global rate includes calendar.");
     clock.Advance(TimeSpan.FromSeconds(1));
     Check(rates.Check(first, true) == RateLimitHit.None, "New window resets all three limits.");
+    Check(rates.Snapshot() == new RateSnapshot(8, 3, 4, 7, false),
+        "Keep arrival peaks across windows, including refusals.");
+    var bounded = new RequestRates(new RateLimits(2, 1, 2), clock);
+    bounded.Check(first, true);
+    bounded.Check(second, true);
+    Check(bounded.Check(third, false) == RateLimitHit.None && bounded.Snapshot().IpSampleLimited,
+        "A full measurement sample must not interfere with admission.");
     var parallel = new RequestRates(new RateLimits(10, 10, 10), clock);
     var admitted = 0;
     Parallel.For(0, 100, _ =>
     {
         if (parallel.Check(first, true) == RateLimitHit.None) Interlocked.Increment(ref admitted);
     });
+    Check(parallel.Snapshot() == new RateSnapshot(100, 100, 100, 100, false), "Count simultaneous arrivals.");
     Check(admitted == 10, "Concurrent checks must not overspend a window.");
 }
 
