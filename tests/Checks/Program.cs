@@ -6,6 +6,7 @@ using Reflex;
 const string Calendar = "GET /calendar";
 const string Appointment = "GET /api/appointments/{id}";
 
+CheckRates();
 PayloadShape.Check();
 CheckOperation();
 CheckReflex();
@@ -13,6 +14,31 @@ CheckReplay();
 CheckVisitBoundaries();
 await CheckLiveAppAsync();
 Console.WriteLine("Passed payload shape, reflex, replay, visit boundaries, and the live out-of-order booking check.");
+
+void CheckRates()
+{
+    var clock = new ManualClock();
+    var rates = new RequestRates(new RateLimits(2, 3, 4), clock);
+    var first = IPAddress.Loopback;
+    var second = IPAddress.Parse("192.0.2.2");
+    var third = IPAddress.Parse("192.0.2.3");
+    Check(rates.Check(first, true) == RateLimitHit.None && rates.Check(first, true) == RateLimitHit.None,
+        "Allow the exact IP budget.");
+    Check(rates.Check(first.MapToIPv6(), false) == RateLimitHit.Ip, "Share an IP across routes and formats.");
+    Check(rates.Check(second, true) == RateLimitHit.None, "A refusal must leave room for another client.");
+    Check(rates.Check(third, true) == RateLimitHit.Appointments, "Endpoint limit spans visits.");
+    Check(rates.Check(third, false) == RateLimitHit.None, "Calendar remains available.");
+    Check(rates.Check(second, false) == RateLimitHit.Global, "Global rate includes calendar.");
+    clock.Advance(TimeSpan.FromSeconds(1));
+    Check(rates.Check(first, true) == RateLimitHit.None, "New window resets all three limits.");
+    var parallel = new RequestRates(new RateLimits(10, 10, 10), clock);
+    var admitted = 0;
+    Parallel.For(0, 100, _ =>
+    {
+        if (parallel.Check(first, true) == RateLimitHit.None) Interlocked.Increment(ref admitted);
+    });
+    Check(admitted == 10, "Concurrent checks must not overspend a window.");
+}
 
 void CheckOperation()
 {

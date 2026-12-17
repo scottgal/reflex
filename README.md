@@ -2,43 +2,40 @@
 
 **Learn what's normal. React when it isn't.**
 
-Reflex is a small NativeAOT reverse proxy experiment. It compares concurrent appointment lookups with a reviewed baseline and can defer excess work when the endpoint is busy.
+Reflex is a small NativeAOT reverse proxy experiment. It learns how many appointments a visit normally opens at once. When the app is busy, Reflex can ask unusually busy visits to wait. Three simple rate limits also cover traffic from the first request.
 
-## Run the proxy
+## Start locally
 
-One fixed upstream, one protected route, one in-memory decision. [The core](src/Reflex) has no package dependencies. [The host](src/Reflex.Proxy/Program.cs) uses Kestrel and [YARP direct forwarding](https://learn.microsoft.com/en-us/aspnet/core/fundamentals/servers/yarp/direct-forwarding?view=aspnetcore-10.0).
+Run your app on `http://127.0.0.1:8080` or set `REFLEX_ORIGIN`. With .NET 10, build and start Reflex.
 
 ```bash
 dotnet publish src/Reflex.Proxy -c Release -o src/Reflex.Proxy/bin/native
-python3 tests/proxy.py src/Reflex.Proxy/bin/native/reflex-proxy
-```
-
-[What to review before enabling a policy](tests/REVIEW.md) covers baselines, BDF replay and the offline payload experiment.
-
-Add `--holdout` to the Python command to measure the customer impact of two limits on eight labelled synthetic visits. The smoke test brings its own origin and traffic. It exercises learning, preview, approval, forwarding, deferral and recovery.
-
-## Learn, review, enable
-
-Reflex listens on loopback port 8090 and forwards to `http://127.0.0.1:8080` by default. Set `REFLEX_ORIGIN` to change the upstream. Only `GET /api/appointments/{id}` has a reflex.
-
-**Local experiment only.** By default Reflex uses the booking app's existing `booking-visit` cookie. Set `REFLEX_VISIT_COOKIE` to use another short-lived visit cookie. A digest links simultaneous requests in memory. The value is an untrusted grouping hint, never an authenticated identity. Requests without a usable cookie stay unassessed. All linked visits share one `unclassified` baseline. Reflex ignores and strips workflow headers by default.
-
-From the same working directory, run each stage separately. Stop with Ctrl+C between stages.
-
-```bash
 proxy=src/Reflex.Proxy/bin/native/reflex-proxy
-"$proxy" learn
-"$proxy" observe
-cp reflex.proposed.json reflex.json
-"$proxy" enable
+"$proxy"
 ```
 
-1. **Learn** on representative traffic. Each run starts fresh. When you stop, Reflex replaces `reflex.proposed.json`. Only peak counts for the first 100 distinct visits per workflow and coverage totals go to disk. Visit references stay in memory. A visit still in progress at the end contributes only the peak seen so far.
-2. **Inspect** the proposal. For example, `"peakCounts": {"1": 33, "2": 6, "5": 1}` means 40 visits, of which one had five concurrent lookups. The suggested `usualPeak` is two, the 95th percentile. Each group needs at least 20 visits. If the sample looks wrong, repeat learning. You can adjust each positive `usualPeak` before preview.
-3. **Observe** new traffic against the proposal. All requests pass through. On shutdown, check coverage, above-peak lookups, proposed per-visit deferrals (429) and capacity refusals (503). These are evaluated against observed concurrency. Enforcement can change later concurrency. Copy the file only when satisfied. Back up any existing approved file before replacing it.
-4. **Enable** loads only `reflex.json`. Under pressure (eight concurrent lookups), an above-baseline visit gets 429. At ten, remaining appointment requests receive 503 until capacity returns. Missing labels skip the visit check. The capacity cap still applies. Restart with `observe` to stop enforcement.
+1. **Learn.** Send traffic through `http://127.0.0.1:8090`. After at least 20 distinct visits to `GET /api/appointments/{id}`, press Ctrl+C. Reflex saves `reflex.proposed.json` in the current directory. An incomplete run leaves existing files alone.
+2. **Preview.** Run `"$proxy"` again from the same directory. It previews the proposal, falling back to the approved policy if needed. All traffic passes. Press Ctrl+C to see what would have been refused. Adjust the proposal and preview again as needed.
+3. **Approve.** Run `"$proxy" approve` to validate the proposal and save it as `reflex.json`. The previous approval is backed up as `reflex.json.previous`.
+4. **Enable.** Run `"$proxy" enable` to enforce the approved file. Stop and restart without arguments to return to preview. Use `"$proxy" learn` for a fresh sample.
 
-The proxy reads its policy once at startup. Nothing in live traffic can overwrite the approved file. To try a later baseline repeat the process. Keep the origin and grouping configuration consistent between learning and enforcement.
+### What to review
+
+**Starter limits** use one-second windows per proxy process. These are editable demo values. Reflex doesn't learn them. Change positive integers in `requestsPerSecond` before approval. Older policies without this section inherit the defaults.
+
+| Setting | Requests per second | When exceeded |
+|---|---:|---|
+| `perIp` | 60 across all routes for one IP | 429 |
+| `appointments` | 120 across all IPs for appointment lookups | 503 |
+| `global` | 300 across all IPs and routes | 503 |
+
+Reflex checks them in that order, including requests without a visit cookie. **Clients connecting through the same loopback address share one IP limit.** See trusted grouping below if your ingress knows the original IP.
+
+**Learned concurrency** uses the app's `booking-visit` cookie. Set `REFLEX_VISIT_COOKIE` to change the name. A digest links simultaneous requests in memory. This is an untrusted grouping hint. Missing cookies skip the visit check. All linked visits share one `unclassified` baseline by default.
+
+Each of the first 100 distinct visits per group contributes its highest simultaneous lookup count seen during learning. For example, `"peakCounts": {"1": 33, "2": 6, "5": 1}` gives a suggested `usualPeak` of two at the 95th percentile. Check that the sample represents your users before accepting or editing that value.
+
+With eight lookups already running, an above-peak visit gets 429. At ten, other lookups get 503 until capacity returns. Preview reports rate and concurrency decisions separately. A forwarded request can appear in both counts. [Review the baseline and customer impact](tests/REVIEW.md) before enabling.
 
 ### Try it without an ingress
 
@@ -57,9 +54,20 @@ Stop the proxy. Expect 20 unclassified visits with a peak of one each. This exer
 
 ### Optional trusted grouping
 
-Set `REFLEX_TRUST_INGRESS=1` only behind an integration which overwrites `X-Reflex-Visit` and `X-Reflex-Workflow` (`customer` or `dashboard`). This replaces cookie grouping with two reviewed baselines. Both require 20 visits. The proxy cannot verify these labels itself. Relearn when switching modes. In trusted mode the original no-argument fixture launch still accepts `REFLEX_PEAKS=fixtures/appointments.peaks` and optional `REFLEX_ENABLE=1`. Explicit commands ignore those flags.
+Set `REFLEX_TRUST_INGRESS=1` only behind an integration which overwrites `X-Reflex-Visit` and `X-Reflex-Workflow` (`customer` or `dashboard`). It must also overwrite or strip `X-Reflex-Client-IP`. A missing or invalid IP falls back to the socket address. Reflex strips all three headers before forwarding and ignores them by default. Trusted mode replaces cookie grouping with two reviewed baselines. Both require 20 visits. The proxy cannot verify these labels itself. Relearn when switching modes. In trusted mode the original no-argument fixture launch still accepts `REFLEX_PEAKS=fixtures/appointments.peaks` and optional `REFLEX_ENABLE=1`. Explicit commands ignore those flags.
+
+### Test without your own app
+
+```bash
+python3 tests/proxy.py src/Reflex.Proxy/bin/native/reflex-proxy --holdout
+```
+
+The harness supplies its own origin and traffic. It exercises learning, preview, approval, forwarding, rate limits and recovery. The optional `--holdout` compares two concurrency limits on eight labelled synthetic visits.
 
 ### Native size experiment
+
+[The core](src/Reflex) has no package dependencies. [The host](src/Reflex.Proxy/Program.cs) uses Kestrel and [YARP direct forwarding](https://learn.microsoft.com/en-us/aspnet/core/fundamentals/servers/yarp/direct-forwarding?view=aspnetcore-10.0).
+
 
 Apple Silicon, .NET 10.0.16, Release NativeAOT. Sizes are for the executable alone. Each row keeps YARP's direct forwarder.
 
@@ -72,6 +80,7 @@ Apple Silicon, .NET 10.0.16, Release NativeAOT. Sizes are for the executable alo
 | Add live learning and JSON policy review | 10,045,728 |
 | Add cookie-based visit grouping | 10,062,256 |
 | Report both refusal reasons | 10,062,272 |
+| Guided setup and starter rate limits | 10,078,800 |
 
 For a diagnostics build, add `-p:EventSourceSupport=true -p:MetricsSupport=true` to the publish command. For a size breakdown add `-p:IlcGenerateMapFile=true` and inspect `reflex-proxy.map.xml` under `obj/Release`. Symbols that name YARP account for about 146 KB in the final map. Shared framework code and inlined code cannot be attributed by that count.
 

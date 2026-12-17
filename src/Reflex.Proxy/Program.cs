@@ -4,29 +4,59 @@ using System.Text;
 using Reflex;
 using Yarp.ReverseProxy.Forwarder;
 
+if (args is ["--help"] or ["-h"] or ["help"])
+{
+    Console.WriteLine("""
+        Reflex | GET /api/appointments/{id}
+        Run reflex-proxy to learn, or preview an existing policy. Stop with Ctrl+C.
+        No traffic is refused unless enforcement is explicitly enabled.
+
+        learn     Collect a fresh sample and save reflex.proposed.json on shutdown.
+        observe   Preview the proposal, or the approved policy if there is no proposal.
+        approve   Save the reviewed proposal as reflex.json and exit.
+        enable    Serve with reflex.json. Stop and restart without arguments to preview.
+
+        http://127.0.0.1:8090 forwards to REFLEX_ORIGIN (default http://127.0.0.1:8080).
+        Set REFLEX_VISIT_COOKIE to the app's visit cookie (default booking-visit).
+        """);
+    return 0;
+}
+if (args is not ([] or ["learn"] or ["observe"] or ["approve"] or ["enable"]))
+{
+    Console.Error.WriteLine("Unknown command. Run reflex-proxy --help.");
+    return 2;
+}
+
 // A cookie links requests only. Trust workflow headers solely behind an explicit local integration.
 var trusted = Environment.GetEnvironmentVariable("REFLEX_TRUST_INGRESS") == "1";
 var cookieName = Environment.GetEnvironmentVariable("REFLEX_VISIT_COOKIE") ?? "booking-visit";
 var origin = Environment.GetEnvironmentVariable("REFLEX_ORIGIN") ?? "http://127.0.0.1:8080";
 if (!Uri.TryCreate(origin, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https")
     || uri.PathAndQuery != "/" || uri.Fragment != "" || uri.UserInfo != "")
-    throw new ArgumentException("REFLEX_ORIGIN must be an HTTP(S) origin without a path or credentials.");
-
-if (args is not ([] or ["learn"] or ["observe"] or ["enable"]))
 {
-    Console.Error.WriteLine("Usage: reflex-proxy learn | observe | enable");
+    Console.Error.WriteLine("Set REFLEX_ORIGIN to an HTTP(S) origin, e.g. http://127.0.0.1:8080.");
     return 2;
 }
-var mode = args.FirstOrDefault();
-var learning = mode == "learn" ? new Learning(trusted) : null;
+
+var preview = File.Exists(Learning.Proposal) ? Learning.Proposal : Learning.Approved;
+var fixture = trusted && args.Length == 0 ? Environment.GetEnvironmentVariable("REFLEX_PEAKS") : null;
+var mode = args.FirstOrDefault() ?? (fixture != null ? "fixture" : File.Exists(preview) ? "observe" : "learn");
+var limits = new RateLimits();
+var learning = mode == "learn" ? new Learning(trusted, limits) : null;
 var endpoint = new EndpointReflex();
 try
 {
-    if (mode is "observe" or "enable")
-        endpoint = Learning.Load(mode == "observe" ? Learning.Proposal : Learning.Approved, trusted);
-    else if (trusted && mode is null && Environment.GetEnvironmentVariable("REFLEX_PEAKS") is { } path)
+    if (mode == "approve")
     {
-        foreach (var line in File.ReadLines(path))
+        Learning.Load(Learning.Proposal, trusted, approve: true);
+        Console.WriteLine("Approved reflex.json. Run reflex-proxy enable to enforce it.");
+        return 0;
+    }
+    if (mode is "observe" or "enable")
+        (endpoint, limits) = Learning.Load(mode == "observe" ? preview : Learning.Approved, trusted);
+    else if (fixture != null)
+    {
+        foreach (var line in File.ReadLines(fixture))
         {
             var fields = line.Split('|');
             if (fields.Length != 3) throw new FormatException("Expected Workflow|Family|Peak");
@@ -36,16 +66,30 @@ try
     }
 }
 catch (Exception ex) when (ex is IOException or FormatException or InvalidOperationException or
-    UnauthorizedAccessException or System.Text.Json.JsonException or KeyNotFoundException)
+    UnauthorizedAccessException or System.Text.Json.JsonException or KeyNotFoundException or ArgumentException or OverflowException)
 {
-    Console.Error.WriteLine($"Cannot load policy: {ex.Message} Run learn first. Enable requires a reviewed reflex.json.");
+    Console.Error.WriteLine($"Cannot start {mode}. {ex.Message}");
+    if (mode == "enable" && File.Exists(Learning.Proposal))
+        Console.Error.WriteLine("Preview with reflex-proxy observe, then run reflex-proxy approve if satisfied.");
+    else
+        Console.Error.WriteLine("Check your policy or collect a new sample with reflex-proxy learn.");
     return 2;
 }
-var enabled = endpoint.SetEnabled(mode == "enable" || (mode is null && Environment.GetEnvironmentVariable("REFLEX_ENABLE") == "1"));
-Console.WriteLine(learning is not null ? "Learning. Stop with Ctrl+C to save the proposal." :
-    enabled ? "Reflex enabled" : "Reflex observing");
+var enabled = endpoint.SetEnabled(mode == "enable" || (mode == "fixture" && Environment.GetEnvironmentVariable("REFLEX_ENABLE") == "1"));
+Console.WriteLine($"Reflex | http://127.0.0.1:8090 -> {origin} | GET /api/appointments/{{id}}");
+Console.WriteLine(trusted ? "Grouping by trusted workflow headers." : $"Linking visits with the {cookieName} cookie.");
+Console.WriteLine(mode switch
+{
+    "learn" => $"Learning. Send traffic through port 8090. Stop with Ctrl+C after {EndpointReflex.Minimum}+ visits per group.",
+    "observe" => $"Previewing {preview}. All traffic passes. Stop with Ctrl+C for the impact summary.",
+    "enable" => "Enforcing reflex.json. Stop with Ctrl+C and restart without arguments to preview.",
+    _ => enabled ? "Fixture enforcement enabled." : "Observing fixture traffic."
+});
 
-Console.WriteLine(trusted ? "Grouping by trusted workflow headers" : $"Unclassified visits using cookie {cookieName}");
+var rates = new RequestRates(limits);
+var hits = new long[4];
+Console.WriteLine($"Requests/second: {limits.PerIp} per IP, {limits.Appointments} appointments, {limits.Global} global.");
+if (!trusted) Console.WriteLine("Loopback peers share an IP budget. Forwarded IP headers are ignored.");
 var builder = WebApplication.CreateEmptyBuilder(new WebApplicationOptions());
 builder.WebHost.UseKestrelCore();
 builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 8090));
@@ -70,9 +114,26 @@ var visits = new Dictionary<(Workflow?, string?), int>();
 var busy = 0;
 app.Run(async context =>
 {
-    if (!HttpMethods.IsGet(context.Request.Method) ||
-        !context.Request.Path.StartsWithSegments("/api/appointments", out var rest) ||
-        !OneSegment(rest.Value))
+    var appointment = HttpMethods.IsGet(context.Request.Method) &&
+        context.Request.Path.StartsWithSegments("/api/appointments", out var rest) && OneSegment(rest.Value);
+    var address = context.Connection.RemoteIpAddress ?? IPAddress.None;
+    if (trusted && context.Request.Headers["X-Reflex-Client-IP"] is { Count: 1 } ips &&
+        IPAddress.TryParse(ips[0], out var clientIp))
+        address = clientIp;
+    context.Request.Headers.Remove("X-Reflex-Client-IP");
+    var hit = rates.Check(address, appointment);
+    if (hit != RateLimitHit.None)
+    {
+        Interlocked.Increment(ref hits[(int)hit]);
+        if (enabled)
+        {
+            context.Response.StatusCode = hit == RateLimitHit.Ip ? 429 : 503;
+            context.Response.Headers.RetryAfter = "1";
+            return;
+        }
+    }
+
+    if (!appointment)
     {
         await ForwardAsync(context);
         return;
@@ -122,11 +183,24 @@ app.Run(async context =>
     }
 });
 await app.RunAsync();
-if (learning is not null) learning.Finish();
+Console.WriteLine($"{(enabled ? "Actual" : "Preview")} rate limits: {hits[1]} IP (429), {hits[2]} appointments (503), {hits[3]} global (503).");
+if (learning is not null)
+{
+    try { learning.Finish(); }
+    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+    {
+        Console.Error.WriteLine($"Could not save {Learning.Proposal} in {Environment.CurrentDirectory}. {ex.Message}");
+        return 2;
+    }
+}
 else
 {
     Console.WriteLine($"GET /api/appointments/{{id}}: {checkedRequests} requests, {checkedRequests - unassessed} assessed, {abovePeak} above peak.");
-    Console.WriteLine($"{(enabled ? "Actual" : "Preview")} 429: {deferred}, 503: {capacity}.");
+    Console.WriteLine($"{(enabled ? "Actual" : "Preview")} concurrency limits: 429: {deferred}, 503: {capacity}.");
+    if (checkedRequests == unassessed)
+        Console.WriteLine("No assessed lookups. Check the appointment route and visit grouping before enabling.");
+    else if (mode == "observe" && preview == Learning.Proposal)
+        Console.WriteLine("If the impact is acceptable, run reflex-proxy approve, then reflex-proxy enable.");
 }
 return 0;
 

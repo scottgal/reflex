@@ -2,7 +2,7 @@ using System.Text.Json;
 using Reflex;
 
 // One calibration run for the one route protected by this proxy. Only counts leave memory.
-internal sealed class Learning(bool trusted)
+internal sealed class Learning(bool trusted, RateLimits rates)
 {
     public const string Proposal = "reflex.proposed.json";
     public const string Approved = "reflex.json";
@@ -45,20 +45,32 @@ internal sealed class Learning(bool trusted)
         {
             json.WriteStartObject();
             json.WriteString("endpoint", Route);
+            json.WriteStartObject("requestsPerSecond");
+            json.WriteNumber("perIp", rates.PerIp);
+            json.WriteNumber("appointments", rates.Appointments);
+            json.WriteNumber("global", rates.Global);
+            json.WriteEndObject();
             foreach (var (group, visits) in _groups)
                 WriteGroup(json, group.ToString().ToLowerInvariant(), visits);
             json.WriteNumber("unlabelledRequests", _unlabelled);
             json.WriteNumber("outsideSampleRequests", _overflow);
             json.WriteEndObject();
         }
-        var temp = Proposal + ".tmp";
-        File.WriteAllBytes(temp, buffer.ToArray());
-        File.Move(temp, Proposal, overwrite: true);
-        Console.WriteLine($"Saved {Proposal}. Unlabelled requests: {_unlabelled}. Outside sample: {_overflow}.");
+        Console.WriteLine($"Unlabelled requests: {_unlabelled}. Outside sample: {_overflow}.");
         if (_groups.Values.Any(v => v.Count < EndpointReflex.Minimum))
-            Console.WriteLine($"Need {EndpointReflex.Minimum} distinct visits per workflow. Repeat learn with enough traffic.");
-        else
-            Console.WriteLine("Next: reflex-proxy observe. Review the distribution before copying the proposal to reflex.json.");
+        {
+            Console.WriteLine($"No files changed. Run reflex-proxy learn with at least {EndpointReflex.Minimum} visits per group in one run.");
+            return;
+        }
+        Save(Proposal, buffer.ToArray());
+        Console.WriteLine($"Saved {Proposal}. Run reflex-proxy again to preview it on fresh traffic.");
+    }
+
+    private static void Save(string path, byte[] bytes)
+    {
+        var temp = path + ".tmp";
+        File.WriteAllBytes(temp, bytes);
+        File.Move(temp, path, overwrite: true);
     }
 
     private static void WriteGroup(Utf8JsonWriter json, string name, Dictionary<string, int> visits)
@@ -80,17 +92,33 @@ internal sealed class Learning(bool trusted)
             Console.WriteLine($"{name}: {peaks.Length} visits, insufficient sample.");
     }
 
-    public static EndpointReflex Load(string path, bool trusted)
+    public static (EndpointReflex Endpoint, RateLimits Limits) Load(string path, bool trusted, bool approve = false)
     {
         if (!File.Exists(path)) throw new FormatException($"Missing {path}.");
-        using var data = JsonDocument.Parse(File.ReadAllBytes(path));
+        var bytes = File.ReadAllBytes(path);
+        using var data = JsonDocument.Parse(bytes);
         var root = data.RootElement;
         if (root.GetProperty("endpoint").GetString() != Route)
             throw new FormatException($"Expected {Route}.");
         if (root.TryGetProperty("unclassified", out _) == trusted)
             throw new FormatException("Grouping differs from the learning run. Check REFLEX_TRUST_INGRESS.");
-        return trusted ? EndpointReflex.FromReviewedLimits(Read("customer"), Read("dashboard"))
+        var limits = new RateLimits();
+        if (root.TryGetProperty("requestsPerSecond", out var rates))
+        {
+            limits = new RateLimits(rates.GetProperty("perIp").GetInt32(),
+                rates.GetProperty("appointments").GetInt32(), rates.GetProperty("global").GetInt32());
+            if (limits.PerIp < 1 || limits.Appointments < 1 || limits.Global < 1)
+                throw new FormatException("requestsPerSecond values must all be positive.");
+        }
+        var endpoint = trusted ? EndpointReflex.FromReviewedLimits(Read("customer"), Read("dashboard"))
             : EndpointReflex.FromUnclassifiedLimit(Read("unclassified"));
+
+        if (approve)
+        {
+            if (File.Exists(Approved)) File.Copy(Approved, Approved + ".previous", overwrite: true);
+            Save(Approved, bytes);
+        }
+        return (endpoint, limits);
 
         int Read(string group)
         {
@@ -99,6 +127,7 @@ internal sealed class Learning(bool trusted)
                 item.GetProperty("usualPeak").ValueKind != JsonValueKind.Number ||
                 !item.GetProperty("usualPeak").TryGetInt32(out var peak) || peak < 1)
                 throw new FormatException($"Need {EndpointReflex.Minimum} visits and a positive usualPeak for {group}.");
+            Console.WriteLine($"{group}: {item.GetProperty("visits").GetInt32()} visits, usual peak {peak}.");
             return peak;
         }
     }

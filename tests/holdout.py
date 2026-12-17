@@ -45,3 +45,33 @@ def evaluate(get, arrived, release):
           f'429={ordinary.count(429)}, 503={ordinary.count(503)}, recovered={len(retry)}. '
           f'Redundant lookups deferred {excess.count(429)}/{len(excess)}.')
     return outcomes
+
+
+def check_repeats(get, arrived, release):
+    """Test-only signal. Hold eight lookups open including two from the measured visit."""
+    target = '/api/appointments/41'
+    # (purpose, first active path, intended outcome). Intent never reaches the proxy.
+    cases = [
+        ('compare another time', '/api/appointments/42', 'serve'),
+        ('redundant refresh', target, 'defer'),
+        ('second tab opens the same appointment', target, 'serve'),
+    ]
+    hits = []
+    with ThreadPoolExecutor(8) as pool:
+        for i, (purpose, first, expected) in enumerate(cases):
+            visit = f'repeat-{i}'
+            active = [(visit, first), (visit, '/api/appointments/43')]
+            active.extend((f'other-{n}', target) for n in range(6))
+            release.clear()
+            try:
+                pending = [pool.submit(get, path, key, 'customer', True) for key, path in active]
+                assert all(arrived.acquire(timeout=3) for _ in pending)
+                repeat = (visit, target) in active
+                assert get(target, visit) == (200, target.encode())
+                if repeat:
+                    hits.append(expected)
+                print(f'{purpose}: same visit and target={repeat}, expected={expected}')
+            finally:
+                release.set()
+            assert all(job.result()[0] == 200 for job in pending)
+    assert hits == ['defer', 'serve']

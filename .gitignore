@@ -9,3 +9,5 @@
 /reflex.proposed.json*
 
 __pycache__/
+/reflex.json.tmp
+/reflex.json.previous

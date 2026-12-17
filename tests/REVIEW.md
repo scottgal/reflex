@@ -1,6 +1,6 @@
 # Would I enable this reflex?
 
-Start with one endpoint and the work you want to preserve. Here a customer should still be able to open an appointment while a dashboard refreshes. A 429 delays that visit. A 503 means the appointment pool is full. Count both.
+Start with one endpoint and the work you want to preserve. Here a customer should still be able to open an appointment while a dashboard refreshes. Check the rate summary first. The IP budget can cause 429 and the appointment or global budget can cause 503. The separate concurrency summary counts visit deferrals (429) and a full appointment pool (503). Preview forwards every request so both summaries can include the same lookup. Do not add them together.
 
 ## 1. Does the sample represent the site?
 
@@ -43,7 +43,7 @@ Run `python3 tests/proxy.py src/Reflex.Proxy/bin/native/reflex-proxy --holdout` 
 
 In both enforced runs the capacity refusal occurs when ten other requests are running. Changing the visit limit cannot recover that place. The retry test waits one second after releasing all work and checks the response body. It establishes that the lookup can succeed after recovery. It says nothing about a customer waiting that long or completing a booking.
 
-Compare “busy comparison” and “redundant fetch”. Both have two outstanding customer lookups and six other active requests. Their intended outcomes differ. Changing the threshold moves both together. Deciding between them would require another observation, for example whether a lookup duplicates work already in progress. First establish whether customers experience this often enough to justify collecting that evidence.
+Compare “busy comparison” and “redundant fetch”. Both have two outstanding customer lookups and six other active requests. Their intended outcomes differ. Changing the threshold moves both together. The holdout harness also checks whether the same visit already has the exact target in flight. That distinguishes a comparison of different times from a redundant refresh. It also flags a legitimate second tab opening the same appointment. This signal stays in the harness.
 
 This is a deliberately constructed boundary test. The proportions are not population estimates. Once we use these cases to choose a policy, reserve a fresh set for evaluating the choice.
 

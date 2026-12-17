@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 
-from holdout import evaluate
+from holdout import check_repeats, evaluate
 
 arrived = threading.Semaphore(0)
 release = threading.Event()
@@ -51,7 +51,7 @@ class Origin(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == '/api/appointments/123':
             bdf_arrivals.release()
-        if self.path.endswith('/wait'):
+        if self.path.endswith('/wait') or self.headers.get('X-Test-Hold') == '1':
             arrived.release()
             release.wait(25)
         assert 'X-Reflex-Visit' not in self.headers
@@ -63,9 +63,11 @@ class Origin(BaseHTTPRequestHandler):
         pass
 
 
-def get(path, visit='A', workflow='customer'):
+def get(path, visit='A', workflow='customer', hold=False):
     conn = HTTPConnection('127.0.0.1', 8090, timeout=5)
     headers = {'X-Reflex-Visit': visit, 'X-Reflex-Workflow': workflow}
+    if hold:
+        headers['X-Test-Hold'] = '1'
     if workflow != 'unknown':
         headers['Cookie'] = 'booking-visit=' + visit
     conn.request('GET', path, headers=headers)
@@ -75,12 +77,51 @@ def get(path, visit='A', workflow='customer'):
     return result
 
 
+def rates(folder, policy):
+    # A fresh proxy for each case starts with empty one-second counters.
+    exe = os.path.abspath(sys.argv[1])
+    env = dict(os.environ, REFLEX_ORIGIN=f'http://127.0.0.1:{origin.server_port}', REFLEX_TRUST_INGRESS='0')
+    route = '/api/appointments/1234'
+    for mode, key, path, expected in [
+        ('observe', 'perIp', '/calendar', 200),
+        ('enable', 'perIp', '/calendar', 429),
+        ('enable', 'appointments', route, 503),
+        ('enable', 'global', '/calendar', 503)
+    ]:
+        data = json.loads(policy)
+        data['requestsPerSecond'][key] = 1
+        name = 'reflex.proposed.json' if mode == 'observe' else 'reflex.json'
+        Path(folder, name).write_text(json.dumps(data))
+        process = subprocess.Popen([exe, mode], cwd=folder, env=env, stdout=subprocess.PIPE, text=True)
+        try:
+            for _ in range(100):
+                assert process.poll() is None
+                try:
+                    first = get(path)[0]
+                    break
+                except ConnectionRefusedError:
+                    time.sleep(.05)
+            else:
+                raise RuntimeError('Proxy did not start')
+            assert first == 200
+            assert get(path, 'another-visit')[0] == expected
+            if key == 'appointments':
+                assert get('/calendar')[0] == 200
+        finally:
+            process.terminate()
+            output, _ = process.communicate(timeout=5)
+        assert process.returncode == 0
+        if mode == 'observe':
+            assert 'Preview rate limits: 1 IP' in output
+    print('Passed IP, appointment and global rate checks.')
+
+
 def run(enabled, mode=None, directory=None, trusted=True, trial=False):
     env = dict(os.environ, REFLEX_TRUST_INGRESS='1' if trusted else '0', REFLEX_VISIT_COOKIE='booking-visit',
                REFLEX_ENABLE=str(int(enabled)), REFLEX_PEAKS='fixtures/appointments.peaks',
                REFLEX_ORIGIN=f'http://127.0.0.1:{origin.server_port}')
     command = [os.path.abspath(sys.argv[1])]
-    if mode:
+    if mode and mode != "auto":
         command.append(mode)
     process = subprocess.Popen(command, env=env, cwd=directory, stdout=subprocess.PIPE, text=True)
     try:
@@ -93,9 +134,15 @@ def run(enabled, mode=None, directory=None, trusted=True, trial=False):
                 time.sleep(.05)
         else:
             raise RuntimeError('Proxy did not start')
+        if trial == 'repeats':
+            return check_repeats(get, arrived, release)
         if trial:
             return evaluate(get, arrived, release)
         lookup = '/api/appointments/'
+        if mode == 'auto' and not Path(directory, 'reflex.proposed.json').exists():
+            mode = 'learn'
+        elif mode == 'auto':
+            mode = 'observe'
         if mode == 'learn':
             assert get(lookup+'1', 'private-id', 'unknown')[0] == 200
             # Deterministic peaks from the booking article. Wait for the origin, never a sleep.
@@ -157,7 +204,7 @@ def run(enabled, mode=None, directory=None, trusted=True, trial=False):
             extra = 3 if not trusted and '--bdf' in sys.argv else 0
             count429 = (2 if trusted else 3) + 2 * extra
             kind = 'Actual' if enabled else 'Preview'
-            assert f'{kind} 429: {count429}, 503: {1 + extra}.' in output
+            assert f'{kind} concurrency limits: 429: {count429}, 503: {1 + extra}.' in output
 
 
 with Server(('127.0.0.1', 0), Origin) as origin:
@@ -182,6 +229,7 @@ with Server(('127.0.0.1', 0), Origin) as origin:
         run(True, 'enable', folder)
         assert approved.read_bytes() == candidate.read_bytes()
         if '--holdout' in sys.argv:
+            run(False, 'observe', folder, trial='repeats')
             print('Held-out visits: preview, approved p95, then alternative customer limit')
             assert run(False, 'observe', folder, trial=True) == [200]*8
             assert run(True, 'enable', folder, trial=True) == [200, 200, 200, 429, 200, 503, 429, 429]
@@ -191,15 +239,46 @@ with Server(('127.0.0.1', 0), Origin) as origin:
             assert run(True, 'enable', folder, trial=True) == [200, 200, 200, 200, 200, 503, 200, 429]
             assert candidate.read_text() != approved.read_text()
     with tempfile.TemporaryDirectory() as folder:
-        run(False, 'learn', folder, trusted=False)
+        run(False, 'auto', folder, trusted=False)
         candidate = Path(folder, 'reflex.proposed.json')
         data = json.loads(candidate.read_text())
         assert 'private-' not in candidate.read_text()
         assert 'customer' not in data and 'dashboard' not in data
         assert data['unclassified'] == dict(visits=20, peakCounts={'1': 19, '2': 1}, usualPeak=1)
         assert data['unlabelledRequests'] == 1
-        Path(folder, 'reflex.json').write_text(candidate.read_text())
-        run(False, 'observe', folder, trusted=False)
+        env = dict(os.environ, REFLEX_TRUST_INGRESS='0')
+        exe = os.path.abspath(sys.argv[1])
+        assert 'approve' in subprocess.check_output([exe, '--help'], text=True)
+        run(False, 'auto', folder, trusted=False)
+        approved = Path(folder, 'reflex.json')
+        assert not approved.exists()
+        subprocess.run([exe, 'approve'], cwd=folder, env=env, check=True)
+        assert approved.read_bytes() == candidate.read_bytes()
+        original = approved.read_bytes()
+        candidate.write_text('{')
+        assert subprocess.run([exe, 'approve'], cwd=folder, env=env).returncode == 2
+        assert approved.read_bytes() == original
+        candidate.write_bytes(original)
+        subprocess.run([exe, 'approve'], cwd=folder, env=env, check=True)
+        assert Path(folder, 'reflex.json.previous').read_bytes() == original
+        # An empty calibration cannot destroy either file.
+        process = subprocess.Popen([exe, 'learn'], cwd=folder, env=env, stdout=subprocess.PIPE, text=True)
+        try:
+            for _ in range(100):
+                try:
+                    get('/calendar')
+                    break
+                except ConnectionRefusedError:
+                    time.sleep(.05)
+            else:
+                raise RuntimeError('Learning proxy did not start')
+        finally:
+            process.terminate()
+            out, _ = process.communicate(timeout=5)
+        assert 'No files changed' in out
+        assert candidate.read_bytes() == approved.read_bytes() == original
         run(True, 'enable', folder, trusted=False)
+        assert data['requestsPerSecond'] == {'perIp': 60, 'appointments': 120, 'global': 300}
+        rates(folder, original)
     origin.shutdown()
 print('Passed native forwarding, shadow, active, dashboard and recovery checks.')
