@@ -103,6 +103,7 @@ app.Run(async context =>
         return;
     }
     var route = Discovery.Route(request);
+    if (!learning && route != null) route = policy.Aliases.GetValueOrDefault(route, route);
     var address = context.Connection.RemoteIpAddress ?? IPAddress.None;
     if (trusted && request.Headers["X-Reflex-Client-IP"] is { Count: 1 } ips && IPAddress.TryParse(ips[0], out var ip))
         address = ip;
@@ -125,19 +126,16 @@ app.Run(async context =>
         }
     }
 
-    GroupState? group = null;
-    string? key = null, sampleKey = null;
-    var concurrent = 0;
+    Observation entry = default, sibling = default;
+    RouteState? family = null;
     var forwarded = false;
     if (state != null)
     {
         var identity = Identify(request, address);
-        key = identity.Key;
+        var key = identity.Key;
         lock (gate)
         {
-            if (key != null && !state.Groups.TryGetValue(identity.Group, out group) && learning &&
-                state.Groups.Count < Discovery.MaxGroups)
-                state.Groups.Add(identity.Group, group = new GroupState());
+            var group = key == null ? null : state.Group(identity.Group, learning);
             var active = group?.Active.GetValueOrDefault(key!) ?? 0;
             var above = group?.Limit is int peak && active >= peak;
             if (group?.Limit != null) state.Assessed++;
@@ -154,12 +152,11 @@ app.Run(async context =>
                     return;
                 }
             }
-            state.Busy++;
-            if (group is null) state.Unlinked++;
-            else
+            entry = state.Begin(group, key, learning && byIp);
+            if (learning && policy.Candidate(route!) is { } candidate)
             {
-                sampleKey = group.Enter(key!, active, learning && byIp);
-                concurrent = active + 1;
+                family = candidate;
+                sibling = family.Begin(key == null ? null : family.Group(identity.Group, true), key, byIp);
             }
         }
     }
@@ -179,11 +176,9 @@ app.Run(async context =>
             var kind = forwarded ? Discovery.Kind(context.Response) : "forwardingError";
             lock (gate)
             {
-                state.Busy--;
-                group?.Leave(key!);
-                if (learning && group != null && forwarded && context.Response.StatusCode is >= 200 and < 300
-                    && !group.Record(sampleKey!, concurrent)) state.OutsideSample++;
-                state.Responses[kind] = state.Responses.GetValueOrDefault(kind) + 1;
+                var record = learning && forwarded && context.Response.StatusCode is >= 200 and < 300;
+                state.End(entry, kind, record);
+                family?.End(sibling, kind, record);
             }
         }
     }

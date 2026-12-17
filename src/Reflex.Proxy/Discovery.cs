@@ -26,6 +26,26 @@ internal static class Discovery
         return request.Method + " " + (parts.Length == 1 ? "/" : string.Join('/', parts));
     }
 
+    // Propose only a varying final segment below a shared directory.
+    // Actual membership always comes from observed requests.
+    public static string? Family(string route)
+    {
+        if (!route.StartsWith("GET /", StringComparison.Ordinal)) return null;
+        var start = route.LastIndexOf('/') + 1;
+        if (start <= 5) return null;
+        var leaf = route[start..];
+        if (leaf.Contains('-') && leaf.All(c => c == '-' || char.IsAsciiLetterOrDigit(c)) &&
+            char.IsAsciiLetter(leaf[0]) && char.IsAsciiLetterOrDigit(leaf[^1]))
+            return route[..start] + "{slug}";
+
+        var extension = leaf.LastIndexOf('.');
+        if (extension <= 0) return null;
+        var dot = leaf.LastIndexOf('.', extension - 1);
+        if (dot < 1 || extension - dot - 1 is < 8 or > 32 ||
+            !leaf[(dot + 1)..extension].All(char.IsAsciiHexDigit)) return null;
+        return route[..(start + dot + 1)] + "{hash}" + leaf[extension..];
+    }
+
     public static string Digest(string value) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
 
     public static string Kind(HttpResponse response)
@@ -43,13 +63,44 @@ internal static class Discovery
 
 internal sealed class RouteState
 {
+    public HashSet<string>? Members;
     public int Busy;
     public long Requests, Assessed, Above, Refused, Unlinked, OutsideSample;
     public Dictionary<string, long> Responses { get; } = new();
     public Dictionary<string, GroupState> Groups { get; } = new();
     public int? Rate;
     public int Pressure = 8, Capacity = 10;
+
+    public GroupState? Group(string name, bool learn)
+    {
+        if (!Groups.TryGetValue(name, out var group) && learn && Groups.Count < Discovery.MaxGroups)
+            Groups.Add(name, group = new GroupState());
+        return group;
+    }
+
+    public Observation Begin(GroupState? group, string? key, bool burst)
+    {
+        Busy++;
+        if (group == null)
+        {
+            Unlinked++;
+            return default;
+        }
+        var active = group.Active.GetValueOrDefault(key!);
+        return new(group, key, group.Enter(key!, active, burst), active + 1);
+    }
+
+    public void End(Observation entry, string kind, bool learn)
+    {
+        Busy--;
+        entry.Group?.Leave(entry.Key!);
+        if (learn && entry.Group != null && !entry.Group.Record(entry.Sample!, entry.Concurrent))
+            OutsideSample++;
+        Responses[kind] = Responses.GetValueOrDefault(kind) + 1;
+    }
 }
+
+internal readonly record struct Observation(GroupState? Group, string? Key, string? Sample, int Concurrent);
 
 internal sealed class GroupState
 {

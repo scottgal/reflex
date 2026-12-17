@@ -1,4 +1,5 @@
 """Black-box discovery through the published proxy, with no route list or visit cookie."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -12,15 +13,22 @@ import threading
 import time
 
 
+overlap = threading.Barrier(2)
+
+
 class Site(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.headers.get('Host') != f'127.0.0.1:{self.server.server_port}' or any(
                 h.lower().startswith(('forwarded', 'x-forwarded-', 'x-reflex-', 'x-real-ip')) for h in self.headers):
             self.send_error(400)
             return
+        if self.path.endswith('?pair'):
+            overlap.wait(timeout=3)
         self.send_response(404 if self.path == '/missing' else 200)
         content = 'text/html; charset=utf-8'
-        if self.path.startswith('/data/'):
+        if self.path.startswith('/assets/'):
+            content = 'application/javascript'
+        elif self.path.startswith('/data/') or self.path == '/mixed/item-4':
             content = 'application/vnd.example+json'
         elif self.path == '/bundle':
             content = 'text/css'
@@ -130,5 +138,45 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Site) as site, tempfile.TemporaryDire
     command('enable', expected=2)
     env['REFLEX_ORIGIN'] = 'http://localhost:8090'
     command('learn', expected=2)
+    env['REFLEX_ORIGIN'] = f'http://127.0.0.1:{site.server_port}'
+    with running('learn'):
+        with ThreadPoolExecutor(2) as pool:
+            for n in range(20):
+                paths = [f'/posts/a-story-{2*n+i}?pair' for i in range(2)]
+                assert list(pool.map(request, paths)) == [200, 200]
+        for n in range(6):
+            assert request(f'/assets/site.{n:08x}.js') == 200
+            assert request(f'/data/read-item-{n}') == 200
+            assert request(f'/mixed/item-{n}') == 200
+            assert request(f'/popular/item-{n}') == 200
+            assert request(f'/posts/save-item-{n}', 'POST') == 200
+        for _ in range(20):
+            assert request('/popular/item-0') == 200
+        assert request('/posts/index') == 200
+    inventory = json.loads((root / 'reflex.inventory.json').read_text())['routes']
+    assert inventory['GET /posts/a-story-0']['groups']['all']['peakCounts'] == {'1': 1}
+    data = json.loads(proposal.read_text())
+    routes = data['routes']
+    family = routes['GET /posts/{slug}']
+    assert family['groups']['all']['peakCounts'] == {'2': 20}
+    assert family['groups']['all']['usualPeak'] == 2 and len(family['members']) == 40
+    assert routes['GET /assets/site.{hash}.js']['responses'] == {'resource': 6}
+    assert 'GET /data/{slug}' not in routes and 'POST /posts/{slug}' not in routes
+    assert 'GET /posts/index' in routes
+    assert 'GET /mixed/{slug}' not in routes and 'GET /popular/{slug}' not in routes
+    assert routes['GET /popular/item-0']['groups']['all']['samples'] == 21
+    for invalid in ('GET /mixed/item-4', family['members'][0], 'POST /posts/a-story-1'):
+        family['members'].append(invalid)
+        proposal.write_text(json.dumps(data))
+        command('approve', expected=2)
+        family['members'].pop()
+    family['rate'] = 1
+    proposal.write_text(json.dumps(data))
+    command('approve')
+    with running('enable'):
+        assert request('/posts/a-story-0') == 200
+        assert request('/posts/a-story-1') == 503
+        assert request('/posts/new-story') == request('/posts/index') == 200
+        assert request('/posts/a-story-1', 'POST') == 200
     site.shutdown()
 print('Passed independent discovery, policy isolation, forwarding and startup checks.')

@@ -7,12 +7,52 @@ internal sealed class Learning(string origin, string grouping)
     public const string Approved = "reflex.json";
     public const string Inventory = "reflex.inventory.json";
     public readonly Dictionary<string, RouteState> Routes = new();
+    private readonly Dictionary<string, RouteState> _candidates = new();
+    public readonly Dictionary<string, string> Aliases = new();
     public RateLimits Limits = new();
     public long Skipped;
 
+    // Called under the same lock as the individual route's admission.
+    public RouteState? Candidate(string route)
+    {
+        if (Discovery.Family(route) is not { } name) return null;
+        if (!_candidates.TryGetValue(name, out var state))
+            _candidates.Add(name, state = new RouteState { Members = new() });
+        state.Members!.Add(route);
+        state.Requests++;
+        return state;
+    }
+
     public void Finish()
     {
-        var ready = 0;
+        if (Routes.Count == 0) return;
+        Save(Inventory, Serialize(out _));
+        foreach (var (name, state) in _candidates)
+        {
+            var kind = name.EndsWith("/{slug}", StringComparison.Ordinal) ? "page" : "resource";
+            if (state.Members!.Count < 5 || state.Responses.GetValueOrDefault(kind) != state.Requests) continue;
+            // Preserve any route that already has an independent baseline.
+            if (state.Members.Any(key => Routes[key].Groups.Values.Any(g => g.Peaks.Count >= EndpointBaseline.Minimum))) continue;
+            foreach (var member in state.Members) Routes.Remove(member);
+            Routes.Add(name, state);
+            Console.WriteLine($"Proposed {name} for {state.Members.Count} observed paths.");
+        }
+        var bytes = Serialize(out var ready);
+        Console.WriteLine($"{Routes.Count} routes, {ready} ready groups, {Skipped} untracked requests.");
+        foreach (var (route, state) in Routes.OrderByDescending(x => x.Value.Requests).Take(10))
+            Console.WriteLine($"{route}  {state.Requests} requests  {string.Join(", ", state.Responses.Select(p => $"{p.Key} {p.Value}"))}");
+        if (ready == 0)
+        {
+            Console.WriteLine($"See {Inventory}. No policy changed. Need {EndpointBaseline.Minimum} samples in one route group.");
+            return;
+        }
+        Save(Proposal, bytes);
+        Console.WriteLine($"Saved {Proposal}. Run reflex-proxy again to preview it on fresh traffic.");
+    }
+
+    private byte[] Serialize(out int ready)
+    {
+        ready = 0;
         using var buffer = new MemoryStream();
         using (var json = new Utf8JsonWriter(buffer, new JsonWriterOptions { Indented = true }))
         {
@@ -29,6 +69,12 @@ internal sealed class Learning(string origin, string grouping)
             foreach (var (route, state) in Routes.OrderByDescending(x => x.Value.Requests))
             {
                 json.WriteStartObject(route);
+                if (state.Members != null)
+                {
+                    json.WriteStartArray("members");
+                    foreach (var member in state.Members.Order(StringComparer.Ordinal)) json.WriteStringValue(member);
+                    json.WriteEndArray();
+                }
                 json.WriteNumber("requests", state.Requests);
                 json.WriteNumber("unlinked", state.Unlinked);
                 json.WriteNumber("outsideSample", state.OutsideSample);
@@ -59,19 +105,7 @@ internal sealed class Learning(string origin, string grouping)
             json.WriteEndObject();
             json.WriteEndObject();
         }
-        Console.WriteLine($"{Routes.Count} routes, {ready} ready groups, {Skipped} untracked requests.");
-        foreach (var (route, state) in Routes.OrderByDescending(x => x.Value.Requests).Take(10))
-            Console.WriteLine($"{route}  {state.Requests} requests  {string.Join(", ", state.Responses.Select(p => $"{p.Key} {p.Value}"))}");
-        if (Routes.Count == 0) return;
-        var bytes = buffer.ToArray();
-        Save(Inventory, bytes);
-        if (ready == 0)
-        {
-            Console.WriteLine($"See {Inventory}. No policy changed. Need {EndpointBaseline.Minimum} samples in one route group.");
-            return;
-        }
-        Save(Proposal, bytes);
-        Console.WriteLine($"Saved {Proposal}. Run reflex-proxy again to preview it on fresh traffic.");
+        return buffer.ToArray();
     }
 
     private static void Save(string path, byte[] bytes)
@@ -109,9 +143,21 @@ internal sealed class Learning(string origin, string grouping)
         foreach (var route in routes.EnumerateObject())
         {
             if (Routes.Count >= Discovery.MaxRoutes) throw new FormatException("Too many routes.");
-            CheckNames(route.Value, "requests", "unlinked", "outsideSample", "responses", "groups", "rate", "pressure", "capacity");
+            CheckNames(route.Value, "members", "requests", "unlinked", "outsideSample", "responses", "groups", "rate", "pressure", "capacity");
             var state = new RouteState();
+            if (Aliases.ContainsKey(route.Name)) throw new FormatException("Overlapping routes.");
             Routes.Add(route.Name, state);
+            if (route.Value.TryGetProperty("members", out var members))
+            {
+                if (members.GetArrayLength() < 5) throw new FormatException("Too few family members.");
+                foreach (var item in members.EnumerateArray())
+                {
+                    var member = item.GetString();
+                    if (member == null || Aliases.Count >= Discovery.MaxRoutes || Discovery.Family(member) != route.Name ||
+                        Routes.ContainsKey(member) || !Aliases.TryAdd(member, route.Name))
+                        throw new FormatException("Invalid or overlapping route family.");
+                }
+            }
             if (route.Value.TryGetProperty("rate", out _)) state.Rate = Positive(route.Value, "rate");
             if (route.Value.TryGetProperty("pressure", out _)) state.Pressure = Positive(route.Value, "pressure");
             if (route.Value.TryGetProperty("capacity", out _)) state.Capacity = Positive(route.Value, "capacity");

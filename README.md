@@ -41,6 +41,19 @@ The site sends CSS and SVG without file extensions. Reflex uses response content
 
 Use the same origin and grouping throughout. Relearn if switching either or migrating from the original single-route format. Incomplete samples leave previous policies untouched. The proxy never updates an active baseline from live traffic.
 
+### When many URLs serve one purpose
+
+The discovery test opens 40 different articles in pairs. Each URL sees one request. The site handles two at once, twenty times. Reflex measures both while the requests are in flight.
+
+| File | Example | Samples | Usual peak |
+|---|---|---:|---:|
+| `reflex.inventory.json` | `GET /posts/a-story-0` | 1 | Pending |
+| `reflex.proposed.json` | `GET /posts/{slug}` | 20 | 2 |
+
+Reflex proposes a shared history for five or more sibling GET paths with hyphenated slugs returning HTML. It also recognises versioned assets like `/assets/site.4a37bd92.js` when the server consistently returns resources. A mixed set of responses or an existing independent baseline keeps the paths separate.
+
+Check the proposed `members` list before approval. The shared limit applies only to those observed route keys. A new article keeps its own default rate budget until the next learning run. To reject a grouping, remove the entire family entry from the proposal. Its paths retain default rate checks. Editing individual members would leave a histogram measured on a different set of paths.
+
 ### What the numbers mean
 
 By default each burst of overlapping requests from one IP to one route contributes one peak. Once the last request finishes, the next starts a new sample. A lone request contributes one. The first 100 samples with successful 2xx completions per group supply the 95th percentile, `usualPeak`. Twenty samples can come from one client. Success alone can't tell you whether its behaviour was desirable. Use representative traffic and [review the impact](tests/REVIEW.md).
@@ -92,6 +105,7 @@ Apple Silicon, .NET 10.0.16, Release NativeAOT. Sizes are for the executable alo
 | Guided setup and starter rate limits | 10,078,800 |
 | Peak arrivals and single refusal total | 10,095,360 |
 | General route discovery and policy checks | 10,095,248 |
+| Concurrent measurement across related paths | 10,111,840 |
 
 For a diagnostics build, add `-p:EventSourceSupport=true -p:MetricsSupport=true` to the publish command. For a size breakdown add `-p:IlcGenerateMapFile=true` and inspect `reflex-proxy.map.xml` under `obj/Release`. Symbols that name YARP account for about 146 KB in the final map. Shared framework code and inlined code cannot be attributed by that count.
 
