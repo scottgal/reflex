@@ -6,12 +6,13 @@ using Reflex;
 const string Calendar = "GET /calendar";
 const string Appointment = "GET /api/appointments/{id}";
 
+PayloadShape.Check();
 CheckOperation();
 CheckReflex();
 CheckReplay();
 CheckVisitBoundaries();
 await CheckLiveAppAsync();
-Console.WriteLine("Passed reflex, replay, visit boundaries, and the live out-of-order booking check.");
+Console.WriteLine("Passed payload shape, reflex, replay, visit boundaries, and the live out-of-order booking check.");
 
 void CheckOperation()
 {

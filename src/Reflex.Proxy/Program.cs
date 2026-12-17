@@ -61,9 +61,11 @@ using var client = new HttpMessageInvoker(new SocketsHttpHandler
 });
 
 var gate = new Lock();
-var previews = 0;
-var unassessed = 0;
-var checkedRequests = 0;
+var deferred = 0L;
+var capacity = 0L;
+var unassessed = 0L;
+var checkedRequests = 0L;
+var abovePeak = 0L;
 var visits = new Dictionary<(Workflow?, string?), int>();
 var busy = 0;
 app.Run(async context =>
@@ -85,16 +87,21 @@ app.Run(async context =>
         progress = learning?.Record(workflow, visit, active + 1);
         decision = endpoint.Decide(workflow, DeclaredFamily.Other, visit is null ? null : active, busy >= 8);
         checkedRequests++;
-        if (decision.Action == ReflexAction.WouldDefer) previews++;
         if (decision.Action == ReflexAction.Unassessed) unassessed++;
-        if (!enabled || (decision.Action != ReflexAction.Defer && busy < 10))
+        if (decision.Action is ReflexAction.Review or ReflexAction.WouldDefer or ReflexAction.Defer) abovePeak++;
+
+        // Preview and enforcement share precedence. A request can incur at most one refusal.
+        var defer = decision.Action is ReflexAction.WouldDefer or ReflexAction.Defer;
+        if (defer) deferred++;
+        else if (busy >= 10) capacity++;
+        if (!enabled || (!defer && busy < 10))
         {
             busy++;
             if (visit is not null) visits[key] = active + 1;
         }
         else
         {
-            context.Response.StatusCode = decision.Action == ReflexAction.Defer ? 429 : 503;
+            context.Response.StatusCode = defer ? 429 : 503;
             context.Response.Headers.RetryAfter = "1";
             return;
         }
@@ -116,8 +123,11 @@ app.Run(async context =>
 });
 await app.RunAsync();
 if (learning is not null) learning.Finish();
-else if (!enabled)
-    Console.WriteLine($"Observed {checkedRequests} lookups. Would defer {previews}. Unassessed {unassessed}.");
+else
+{
+    Console.WriteLine($"GET /api/appointments/{{id}}: {checkedRequests} requests, {checkedRequests - unassessed} assessed, {abovePeak} above peak.");
+    Console.WriteLine($"{(enabled ? "Actual" : "Preview")} 429: {deferred}, 503: {capacity}.");
+}
 return 0;
 
 // The booking route accepts one non-empty ID and an optional trailing slash.

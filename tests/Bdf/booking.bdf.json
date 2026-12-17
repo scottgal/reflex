@@ -1,0 +1,20 @@
+{
+  "id": "reflex-booking",
+  "description": "Sequential reads from the synthetic booking origin, scoped to test visit A.",
+  "client": {
+    "userAgent": "Reflex-Booking-Test/1.0",
+    "headers": {
+      "Cookie": "booking-visit=A",
+      "X-Reflex-Visit": "A",
+      "X-Reflex-Workflow": "customer"
+    }
+  },
+  "phases": [
+    {
+      "name": "read-appointment",
+      "requestCount": 3,
+      "timing": { "mode": "fixed", "baseRateRps": 10 },
+      "navigation": { "mode": "sequential", "startPath": "/api/appointments/123" }
+    }
+  ]
+}

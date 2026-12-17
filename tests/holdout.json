@@ -1,0 +1,10 @@
+[
+  {"name":"calendar",        "workflow":"customer",  "own":0, "others":0,  "expected":"serve"},
+  {"name":"two tabs",        "workflow":"customer",  "own":1, "others":7,  "expected":"serve"},
+  {"name":"compare times",   "workflow":"customer",  "own":2, "others":0,  "expected":"serve"},
+  {"name":"busy comparison", "workflow":"customer",  "own":2, "others":6,  "expected":"serve"},
+  {"name":"staff refresh",   "workflow":"dashboard", "own":5, "others":3,  "expected":"serve"},
+  {"name":"pool full",       "workflow":"customer",  "own":0, "others":10, "expected":"serve"},
+  {"name":"redundant fetch", "workflow":"customer",  "own":2, "others":6,  "expected":"defer"},
+  {"name":"extra refresh",   "workflow":"dashboard", "own":6, "others":2,  "expected":"defer"}
+]

@@ -13,7 +13,9 @@ dotnet publish src/Reflex.Proxy -c Release -o src/Reflex.Proxy/bin/native
 python3 tests/proxy.py src/Reflex.Proxy/bin/native/reflex-proxy
 ```
 
-The smoke test brings its own origin and traffic. It exercises learning, preview, approval, forwarding, deferral and recovery.
+[What to review before enabling a policy](tests/REVIEW.md) covers baselines, BDF replay and the offline payload experiment.
+
+Add `--holdout` to the Python command to measure the customer impact of two limits on eight labelled synthetic visits. The smoke test brings its own origin and traffic. It exercises learning, preview, approval, forwarding, deferral and recovery.
 
 ## Learn, review, enable
 
@@ -33,7 +35,7 @@ cp reflex.proposed.json reflex.json
 
 1. **Learn** on representative traffic. Each run starts fresh. When you stop, Reflex replaces `reflex.proposed.json`. Only peak counts for the first 100 distinct visits per workflow and coverage totals go to disk. Visit references stay in memory. A visit still in progress at the end contributes only the peak seen so far.
 2. **Inspect** the proposal. For example, `"peakCounts": {"1": 33, "2": 6, "5": 1}` means 40 visits, of which one had five concurrent lookups. The suggested `usualPeak` is two, the 95th percentile. Each group needs at least 20 visits. If the sample looks wrong, repeat learning. You can adjust each positive `usualPeak` before preview.
-3. **Observe** new traffic against the proposal. All requests pass through. On shutdown, check how many would have been deferred and how many lacked labels. Copy the file only when satisfied. Back up any existing approved file before replacing it.
+3. **Observe** new traffic against the proposal. All requests pass through. On shutdown, check coverage, above-peak lookups, proposed per-visit deferrals (429) and capacity refusals (503). These are evaluated against observed concurrency. Enforcement can change later concurrency. Copy the file only when satisfied. Back up any existing approved file before replacing it.
 4. **Enable** loads only `reflex.json`. Under pressure (eight concurrent lookups), an above-baseline visit gets 429. At ten, remaining appointment requests receive 503 until capacity returns. Missing labels skip the visit check. The capacity cap still applies. Restart with `observe` to stop enforcement.
 
 The proxy reads its policy once at startup. Nothing in live traffic can overwrite the approved file. To try a later baseline repeat the process. Keep the origin and grouping configuration consistent between learning and enforcement.
@@ -69,6 +71,7 @@ Apple Silicon, .NET 10.0.16, Release NativeAOT. Sizes are for the executable alo
 | Match the single booking route directly | 9,979,248 |
 | Add live learning and JSON policy review | 10,045,728 |
 | Add cookie-based visit grouping | 10,062,256 |
+| Report both refusal reasons | 10,062,272 |
 
 For a diagnostics build, add `-p:EventSourceSupport=true -p:MetricsSupport=true` to the publish command. For a size breakdown add `-p:IlcGenerateMapFile=true` and inspect `reflex-proxy.map.xml` under `obj/Release`. Symbols that name YARP account for about 146 KB in the final map. Shared framework code and inlined code cannot be attributed by that count.
 
@@ -141,3 +144,16 @@ Provide one JSON object per line, ordered as the events were observed. An `arriv
 Cloudflare can [set a request header](https://developers.cloudflare.com/rules/transform/request-header-modification/reference/fields-functions/) on every request. Overwrite `X-Reflex-Verified-Bot` with the dynamic expression `to_string(cf.client.bot)`. Only use this on a trusted ingress that enforces the overwrite. Pass the result to `EdgeObservation.VerifiedBot`. Missing or untrusted evidence stays unknown. A false value does not establish a human visitor. This optional signal never changes admission.
 
 [OperationCheck](src/Reflex/OperationCheck.cs) illustrates one application invariant. Call it in order for one operation, resource and access decision, even if several requests contribute. Give each independent item its own instance. Close it on completion, expiry or a fresh access decision. A restricted result prepared after denial should be withheld by the handler before it writes. A result already sent requires investigation. The helper returns findings only. The app owns authorisation, correlation, sequencing and enforcement.
+
+## Optional Stylo.Bot replay
+
+With a sibling `../stylobot` checkout, run these after publishing the native proxy.
+
+```bash
+dotnet build tests/Bdf
+python3 tests/proxy.py src/Reflex.Proxy/bin/native/reflex-proxy --bdf
+```
+
+The optional test links [Stylo.Bot’s BdfRunner](https://github.com/scottgal/stylobot/blob/041a5df26b3f2eab189828a58d6d1101f1d3c78f/src/Mostlylucid.BotDetection/Behavioral/BdfRunner.cs) and its models from that checkout. No Stylo.Bot dependency ships with the proxy. [The local scenario](tests/Bdf/booking.bdf.json) uses the runner’s phase format. The separate Stylo.Bot dashboard replay format with a top-level `requests` array is incompatible.
+
+Three sequential GETs run against the loopback proxy at each stage. The harness holds requests open at a synthetic origin to create overlap. It checks both HTTP status and how many requests actually arrived. Observation should forward every request. With enforcement on, expect 200 when quiet, 429 for a visit above its peak under pressure, 503 for a fresh visit at capacity and 200 again after release. This tests admission and recovery. It does not establish human or machine classification accuracy.

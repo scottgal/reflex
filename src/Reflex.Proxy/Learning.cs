@@ -74,7 +74,10 @@ internal sealed class Learning(bool trusted)
         if (limit is int value) json.WriteNumber("usualPeak", value);
         else json.WriteNull("usualPeak");
         json.WriteEndObject();
-        Console.WriteLine($"{name}: {peaks.Length} visits, usual peak {limit?.ToString() ?? "unknown"}");
+        if (limit is int p95)
+            Console.WriteLine($"{name}: {peaks.Length} visits, median {peaks[(peaks.Length - 1) / 2]}, p95 {p95}, max {peaks[^1]}, {peaks.Count(v => v > p95)} above p95.");
+        else
+            Console.WriteLine($"{name}: {peaks.Length} visits, insufficient sample.");
     }
 
     public static EndpointReflex Load(string path, bool trusted)

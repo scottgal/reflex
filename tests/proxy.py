@@ -11,8 +11,26 @@ import sys
 import threading
 import time
 
+from holdout import evaluate
+
 arrived = threading.Semaphore(0)
 release = threading.Event()
+bdf_arrivals = threading.Semaphore(0)
+
+
+def replay(stage, expected, fresh=False):
+    if '--bdf' not in sys.argv:
+        return
+    runner = Path(__file__).parent / 'Bdf/bin/Debug/net10.0/Bdf.dll'
+    command = ['dotnet', runner, str(expected)]
+    if fresh:
+        command.append('fresh')
+    result = subprocess.run(command, check=True,
+                            stdout=subprocess.PIPE, text=True, timeout=6)
+    print(f'BDF {stage}: {result.stdout.strip()}', flush=True)
+    for _ in range(3 if expected == 200 else 0):
+        assert bdf_arrivals.acquire(blocking=False), 'Expected a forwarded request'
+    assert not bdf_arrivals.acquire(blocking=False), 'Unexpected request at origin'
 
 
 class Server(ThreadingHTTPServer):
@@ -31,9 +49,11 @@ class Origin(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if self.path == '/api/appointments/123':
+            bdf_arrivals.release()
         if self.path.endswith('/wait'):
             arrived.release()
-            release.wait(10)
+            release.wait(25)
         assert 'X-Reflex-Visit' not in self.headers
         self.send_response(200)
         self.end_headers()
@@ -55,14 +75,14 @@ def get(path, visit='A', workflow='customer'):
     return result
 
 
-def run(enabled, mode=None, directory=None, trusted=True):
+def run(enabled, mode=None, directory=None, trusted=True, trial=False):
     env = dict(os.environ, REFLEX_TRUST_INGRESS='1' if trusted else '0', REFLEX_VISIT_COOKIE='booking-visit',
                REFLEX_ENABLE=str(int(enabled)), REFLEX_PEAKS='fixtures/appointments.peaks',
                REFLEX_ORIGIN=f'http://127.0.0.1:{origin.server_port}')
     command = [os.path.abspath(sys.argv[1])]
     if mode:
         command.append(mode)
-    process = subprocess.Popen(command, env=env, cwd=directory)
+    process = subprocess.Popen(command, env=env, cwd=directory, stdout=subprocess.PIPE, text=True)
     try:
         for _ in range(100):
             assert process.poll() is None
@@ -73,21 +93,27 @@ def run(enabled, mode=None, directory=None, trusted=True):
                 time.sleep(.05)
         else:
             raise RuntimeError('Proxy did not start')
+        if trial:
+            return evaluate(get, arrived, release)
         lookup = '/api/appointments/'
         if mode == 'learn':
             assert get(lookup+'1', 'private-id', 'unknown')[0] == 200
-            for n in range(20):
-                for group in ('customer', 'dashboard'):
-                    assert get(lookup+'1', f'private-{n}', group)[0] == 200
+            # Deterministic peaks from the booking article. Wait for the origin, never a sleep.
+            groups = {'customer': [1]*33 + [2]*6 + [5], 'dashboard': [4]*12 + [6]*8}
+            if not trusted:
+                groups = {'customer': [1]*19 + [2]}
+            with ThreadPoolExecutor(6) as pool:
+                for group, peaks in groups.items():
+                    for index, peak in enumerate(peaks):
+                        visit = f'private-{index}'
+                        release.clear()
+                        try:
+                            pending = [pool.submit(get, lookup+'wait', visit, group) for _ in range(peak)]
+                            assert all(arrived.acquire(timeout=3) for _ in pending)
+                        finally:
+                            release.set()
+                        assert all(item.result()[0] == 200 for item in pending)
             assert get(lookup+'2', 'private-1')[0] == 200
-            release.clear()
-            with ThreadPoolExecutor(2) as pool:
-                try:
-                    pending = [pool.submit(get, lookup+'wait', 'private-1') for _ in range(2)]
-                    assert all(arrived.acquire(timeout=3) for _ in pending)
-                finally:
-                    release.set()
-                assert all(item.result()[0] == 200 for item in pending)
             return
         conn = HTTPConnection('127.0.0.1', 8090, timeout=5)
         conn.request('POST', lookup+'3', body=b'booking', headers={
@@ -95,11 +121,15 @@ def run(enabled, mode=None, directory=None, trusted=True):
         response = conn.getresponse()
         assert (response.status, response.getheader('X-Origin'), response.read()) == (201, 'test', b'booking')
         conn.close()
+        if not trusted:
+            replay(f'{mode} quiet', 200)
         release.clear()
         with ThreadPoolExecutor(10) as pool:
             try:
                 held = [pool.submit(get, lookup+'wait', v) for v in 'AABBCCDD']
                 assert all(arrived.acquire(timeout=3) for _ in held)
+                if not trusted:
+                    replay(f'{mode} under pressure', 429 if enabled else 200)
                 assert get(lookup+'3')[0] == (429 if enabled else 200)
                 assert get(lookup+'3/?view=detail')[0] == (429 if enabled else 200)
                 assert get(lookup+'3/history')[0] == 200
@@ -107,15 +137,27 @@ def run(enabled, mode=None, directory=None, trusted=True):
                 assert get(lookup+'3', 'B', 'dashboard')[0] == (429 if enabled and not trusted else 200)
                 held.extend(pool.submit(get, lookup+'wait', v) for v in 'EF')
                 assert all(arrived.acquire(timeout=3) for _ in range(2))
+                if not trusted:
+                    replay(f'{mode} full, busy visit', 429 if enabled else 200)
+                    replay(f'{mode} full, fresh visit', 503 if enabled else 200, fresh=True)
                 assert get(lookup+'1', 'G')[0] == (503 if enabled else 200)
                 assert get('/calendar')[0] == 200
             finally:
                 release.set()
             assert all(f.result()[0] == 200 for f in held)
         assert get(lookup+'3')[0] == 200
+        if not trusted:
+            replay(f'{mode} recovered', 200)
     finally:
         process.terminate()
-        assert process.wait(timeout=5) == 0
+        output, _ = process.communicate(timeout=5)
+        print(output, end='')
+        assert process.returncode == 0
+        if not trial and mode in ('observe', 'enable'):
+            extra = 3 if not trusted and '--bdf' in sys.argv else 0
+            count429 = (2 if trusted else 3) + 2 * extra
+            kind = 'Actual' if enabled else 'Preview'
+            assert f'{kind} 429: {count429}, 503: {1 + extra}.' in output
 
 
 with Server(('127.0.0.1', 0), Origin) as origin:
@@ -128,8 +170,9 @@ with Server(('127.0.0.1', 0), Origin) as origin:
         run(False, 'learn', folder)
         assert 'private-' not in candidate.read_text() and not approved.exists()
         data = json.loads(candidate.read_text())
-        assert data['customer'] == dict(visits=20, peakCounts={'1': 19, '2': 1}, usualPeak=1)
-        assert data['dashboard']['visits'] == 20 and data['unlabelledRequests'] == 1
+        assert data['customer'] == dict(visits=40, peakCounts={'1': 33, '2': 6, '5': 1}, usualPeak=2)
+        assert data['dashboard'] == dict(visits=20, peakCounts={'4': 12, '6': 8}, usualPeak=6)
+        assert data['unlabelledRequests'] == 1
         run(False, 'observe', folder)
         assert subprocess.run([os.path.abspath(sys.argv[1]), 'enable'], cwd=folder, env=dict(os.environ, REFLEX_TRUST_INGRESS='1'), timeout=4).returncode == 2
         data['customer']['visits'] = 19
@@ -138,6 +181,15 @@ with Server(('127.0.0.1', 0), Origin) as origin:
         approved.write_text(candidate.read_text())
         run(True, 'enable', folder)
         assert approved.read_bytes() == candidate.read_bytes()
+        if '--holdout' in sys.argv:
+            print('Held-out visits: preview, approved p95, then alternative customer limit')
+            assert run(False, 'observe', folder, trial=True) == [200]*8
+            assert run(True, 'enable', folder, trial=True) == [200, 200, 200, 429, 200, 503, 429, 429]
+            alternative = json.loads(candidate.read_text())
+            alternative['customer']['usualPeak'] = 3
+            approved.write_text(json.dumps(alternative))
+            assert run(True, 'enable', folder, trial=True) == [200, 200, 200, 200, 200, 503, 200, 429]
+            assert candidate.read_text() != approved.read_text()
     with tempfile.TemporaryDirectory() as folder:
         run(False, 'learn', folder, trusted=False)
         candidate = Path(folder, 'reflex.proposed.json')

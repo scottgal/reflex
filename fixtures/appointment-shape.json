@@ -1,0 +1,9 @@
+{
+  "endpoint": "GET /api/appointments/{id}",
+  "direction": "response",
+  "status": 200,
+  "mediaType": "application/json",
+  "maxBytes": 4096,
+  "shape": { "id": "number", "fixture": "boolean" },
+  "reviewIfPresent": ["staffNotes"]
+}
