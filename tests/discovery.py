@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -110,6 +111,8 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Site) as site, tempfile.TemporaryDire
         assert request('/mixed-burst') == 200
         with ThreadPoolExecutor(2) as pool:
             assert list(pool.map(request, ['/mixed-burst?pair', '/mixed-burst?failed-pair'])) == [200, 404]
+        for n in range(10):
+            assert request('/docs/start?draft=secret') == 200
         for n in range(20):
             assert request('/missing') == 404
     early = json.loads((root / 'reflex.inventory.json').read_text())['routes']
@@ -119,13 +122,18 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Site) as site, tempfile.TemporaryDire
     assert mixed['responses'] == {'page': 2, 'error': 1}
     assert mixed['groups']['all']['peakCounts'] == {'1': 1}, mixed
     assert not proposal.exists()
-    with running():
-        for n in range(20):
+    assert early['GET /docs/start']['groups']['all']['samples'] == 10
+    with running() as resumed:
+        for n in range(10):
             assert request('/docs/start?draft=secret') == 200
+        for n in range(20):
             assert request(f'/data/{n}') == 200
             assert request(f'/data/{n}', 'POST', body=b'{}', media='application/json') == 200
         assert request('/bundle') == request('/logo') == 200
         assert request('/data/123e4567-e89b-12d3-a456-426614174000') == 200
+    assert 'Resumed learn' in resumed[0]
+    database = root / 'reflex.db'
+    assert all(value not in database.read_bytes() for value in (b'secret', b'private', b'192.0.2.1'))
     raw = proposal.read_text()
     assert 'secret' not in raw and 'private' not in raw
     data = json.loads(raw)
@@ -135,7 +143,7 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Site) as site, tempfile.TemporaryDire
     assert routes['POST /data/{id}']['groups']['all']['samples'] == 20
     assert routes['POST /data/{id}']['request'] == dict(successes=20, formats=['json'], blockVariance=True, maxDeclaredBytes=4096)
     for asset in ['/logo', '/bundle']:
-        assert routes['GET ' + asset]['responses'] == {'resource': 1}
+        assert routes['GET ' + asset]['responses'] == {'resource': 2}
         assert routes['GET ' + asset]['groups']['all']['usualPeak'] is None
     proposal.write_text(raw.replace('"perIp":', '"perIp": 1, "perIp":'))
     command('approve', expected=2)
@@ -199,11 +207,17 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Site) as site, tempfile.TemporaryDire
                     assert list(pool.map(request, ['/docs/start?pair'] * 2)) == [200, 200]
             assert request('/news?draft=private') == 200
         assert log[0].count('Policy unchanged.') == 1 and log[0].index('Policy unchanged.') < log[0].index('Peak arrivals')
-        assert 'policy peak 1, recent burst p95 2 (24 successful bursts)' in log[0], log
+        assert f'Resumed {mode}' in log[0]
+        bursts = 27 if mode == 'enable' else 26
+        assert f'policy peak 1, recent burst p95 2 ({bursts} successful bursts)' in log[0], log
         assert 'GET /docs/start: new response kind json (1)' in log[0]
-        assert 'Outside policy: GET /news (1)' in log[0] and 'private' not in log[0]
+        assert 'Outside policy: GET /news (1)' in log[0] and "draft=private" not in log[0]
         assert (root / 'reflex.json').read_bytes() == frozen == proposal.read_bytes()
     assert 'Lockdown.' in log[0]
+    with sqlite3.connect(database) as db:
+        assert db.execute("SELECT sum(refusals) FROM history WHERE mode='enable'").fetchone()[0] == 5
+        assert db.execute("SELECT count(*) FROM checkpoints").fetchone()[0] == 3
+        assert db.execute("PRAGMA integrity_check").fetchone()[0] == 'ok'
     for mode in ('learn', 'approve', 'observe'):
         assert 'Lockdown requires' in command(mode, expected=2)
     approved = root / 'reflex.json'
@@ -226,7 +240,7 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Site) as site, tempfile.TemporaryDire
     env['REFLEX_ORIGIN'] = 'http://localhost:8090'
     command('learn', expected=2)
     env['REFLEX_ORIGIN'] = f'http://127.0.0.1:{site.server_port}'
-    with running('learn'):
+    with running('learn', '--fresh'):
         with ThreadPoolExecutor(2) as pool:
             for n in range(20):
                 paths = [f'/posts/a-story-{2*n+i}?pair' for i in range(2)]
@@ -241,6 +255,7 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Site) as site, tempfile.TemporaryDire
             assert request('/popular/item-0') == 200
         assert request('/posts/index') == 200
     inventory = json.loads((root / 'reflex.inventory.json').read_text())['routes']
+    assert 'GET /docs/start' not in inventory
     assert inventory['GET /posts/a-story-0']['groups']['all']['peakCounts'] == {'1': 1}
     data = json.loads(proposal.read_text())
     routes = data['routes']

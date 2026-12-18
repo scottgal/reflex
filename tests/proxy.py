@@ -288,7 +288,7 @@ with Server(('127.0.0.1', 0), Origin) as origin:
         subprocess.run([exe, 'approve'], cwd=folder, env=env, check=True)
         assert Path(folder, 'reflex.json.previous').read_bytes() == original
         # An empty calibration cannot destroy either file.
-        process = subprocess.Popen([exe, 'learn'], cwd=folder, env=env, stdout=subprocess.PIPE, text=True)
+        process = subprocess.Popen([exe, 'learn', '--fresh'], cwd=folder, env=env, stdout=subprocess.PIPE, text=True)
         try:
             for _ in range(100):
                 try:

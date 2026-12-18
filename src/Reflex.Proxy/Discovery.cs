@@ -110,7 +110,6 @@ internal sealed class GroupState
     public BurstBaseline? Recent;
     public bool DriftReported;
     private readonly Dictionary<string, Burst> _active = new();
-    private long _runs;
 
     private sealed class Burst(string sample)
     {
@@ -124,7 +123,7 @@ internal sealed class GroupState
     public void Enter(string key, int active, bool burst)
     {
         if (!_active.TryGetValue(key, out var current))
-            _active[key] = current = new Burst(burst ? (++_runs).ToString() : key);
+            _active[key] = current = new Burst(burst ? Guid.NewGuid().ToString("N") : key);
         current.Active = active + 1;
         current.Peak = Math.Max(current.Peak, current.Active);
         current.Requests++;

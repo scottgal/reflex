@@ -9,6 +9,18 @@ public sealed class BurstBaseline
     private readonly double[] _mass = new double[Overflow];
     public long Samples { get; private set; }
 
+    public double[] Snapshot() => (double[])_mass.Clone();
+
+    public static BurstBaseline Restore(long samples, double[] mass)
+    {
+        if (samples < 1 || mass.Length != Overflow || mass.Any(n => !double.IsFinite(n) || n < 0)
+            || Math.Abs(mass.Sum() - 1) > 1e-9)
+            throw new InvalidDataException("Invalid saved burst distribution.");
+        var result = new BurstBaseline { Samples = samples };
+        mass.CopyTo(result._mass, 0);
+        return result;
+    }
+
     public void Record(int peak)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(peak);

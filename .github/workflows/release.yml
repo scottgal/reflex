@@ -51,7 +51,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang zlib1g-dev rpm cpio
+          sudo apt-get install -y clang zlib1g-dev libsqlite3-0 rpm cpio
       - name: Test and publish NativeAOT
         run: |
           dotnet run --project tests/Checks -c Release
@@ -61,6 +61,7 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then exe+=.exe; fi
           cp "native/$exe" native/LICENSE SECURITY.md stage/
           "stage/$exe" --help
+          if [[ "$RUNNER_OS" == Windows ]]; then python tests/checkpoint.py "stage/$exe"; else python3 tests/checkpoint.py "stage/$exe"; fi
       - name: Run discovery and admission tests
         if: runner.os != 'Windows'
         run: |

@@ -29,11 +29,13 @@ Point Reflex at one HTTP application and use it through the proxy. It builds an 
 
 In the [discovery test](tests/discovery.py), a client opens 40 different articles in pairs. Each URL sees a single request. Across those URLs the site handles **two requests at once, twenty times**. Reflex measures that overlap as it happens and proposes a shared baseline for the observed pages. You can inspect which paths it grouped together before approving it.
 
+**Learning survives restarts.** Ten samples today and ten tomorrow reach the same 20-sample threshold. Reflex keeps its learning and rolling estimates in [SQLite](docs/guide.md#what-survives-a-restart) (`reflex.db`). You review and approve a separate JSON policy.
+
 Reflex keeps measuring after approval. If the recent pattern changes, it tells you. Live traffic can’t rewrite the approved limits. [Lockdown](docs/guide.md#lockdown) lets you pin a deployment to the exact policy you reviewed.
 
 ## Try it locally
 
-With the .NET 10 SDK, NativeAOT build tools and Python 3, run the self-contained experiment from the repository root.
+With the .NET 10 SDK, NativeAOT build tools, system SQLite and Python 3, run the experiment from the repository root.
 
 ```bash
 dotnet publish src/Reflex.Proxy -c Release -o src/Reflex.Proxy/bin/native

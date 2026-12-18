@@ -19,3 +19,4 @@ reflex*.json.*.tmp
 .env.*
 *.pfx
 *.key
+reflex.db*

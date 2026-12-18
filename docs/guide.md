@@ -32,7 +32,7 @@ The site sends CSS and SVG without file extensions. Reflex uses response content
 
 ### Learn, preview, enable
 
-1. **Learn.** A bare launch starts discovery in an empty directory. Each nonempty learning run writes `reflex.inventory.json` on graceful shutdown. Once one group has 20 samples, it also writes `reflex.proposed.json`. Run `"$proxy" learn` for a fresh sample. Save any edits to the previous proposal elsewhere first.
+1. **Learn.** A bare launch starts discovery in an empty directory. Each nonempty learning run writes `reflex.inventory.json` on graceful shutdown. Once one group has 20 samples, it also writes `reflex.proposed.json`. Run `"$proxy" learn` to continue learning even when a proposal exists. Use `"$proxy" learn --fresh` to discard the current learning checkpoint and start a new sample. Save any edits to the previous proposal elsewhere first.
 2. **Preview.** Run `"$proxy"` again from the same directory. It previews the proposal, falling back to the approved file if no proposal exists. Stop with Ctrl+C. Review the total refusals, busiest routes and how much traffic had a baseline. Preview forwards requests, so actual concurrency may change during enforcement.
 3. **Approve.** Run `"$proxy" approve` to validate the proposal and save it as `reflex.json`. For a changed file, this command first prints a comparison and stops. Check the full diff too. Confirm with `"$proxy" approve <proposed-sha256>` using the digest of the proposal you reviewed. The previous approval is backed up as `reflex.json.previous`.
 4. **Enable.** Run `"$proxy" enable` to enforce the approved file. Restart without arguments to preview again. Only the explicit command enables enforcement.
@@ -91,7 +91,7 @@ Check whether the change matches a release or a new workflow. If it does, collec
 
 The [live estimate](../src/Reflex/BurstBaseline.cs) counts one peak when overlapping requests from a client to a route finish. All forwarded requests in that burst must complete with 2xx responses. After 20 equally weighted bursts, each new burst gets 2% of the weight and the previous distribution keeps 98%. Reflex reads the 95th percentile from that distribution. This is an exponentially weighted moving average (EWMA) of the fraction in each peak bucket. Peaks of 33 and above share one bucket.
 
-Old evidence loses half its weight after about 34 successful bursts. Idle time has no effect. The estimate starts fresh on restart. With cookie or ingress grouping a visit can contribute several bursts here, even though it contributes only one peak to the proposed policy.
+Old evidence loses half its weight after about 34 successful bursts. Idle time has no effect. The estimate resumes on restart for the same mode and policy. With cookie or ingress grouping a visit can contribute several bursts here, even though it contributes only one peak to the proposed policy.
 
 ### Lockdown
 
@@ -101,7 +101,7 @@ The proxy prints the SHA-256 of the approved bytes at approval. Keep it separate
 REFLEX_LOCKDOWN="$APPROVED_POLICY_SHA256" "$proxy" enable
 ```
 
-With this setting Reflex accepts only `enable` and checks the exact bytes it loads before listening. It refuses a missing or different file, even if only whitespace changed. There is no automatic reload. The lock applies to processes given the setting. Use a read-only policy directory and manage the environment separately. Keep learning and preview in a separate directory without the lock. Drift reports continue in lockdown. Only the approved limits govern admission.
+With this setting Reflex accepts only `enable` and checks the exact bytes it loads before listening. It refuses a missing or different file, even if only whitespace changed. There is no automatic reload. The lock applies to processes given the setting. Use a read-only policy directory, set `REFLEX_STATE_DIR` to a separate writable directory and manage the environment separately. Keep learning and preview in a separate directory without the lock. Drift reports continue in lockdown. Only the approved limits govern admission.
 
 [The rollout check](../tests/Checks/BaselineEvidence.cs) gives identical traffic two sets of synthetic deployment records. Run `dotnet run --project tests/Checks` to compare the cohorts. A version change can be a plausible explanation for higher concurrency. Confirm it with the app and an independent replay before approving a higher limit.
 
@@ -143,8 +143,32 @@ Apple Silicon, .NET 10.0.16, Release NativeAOT. Sizes are for the executable alo
 | Concurrent measurement across related paths | 10,111,840 |
 | Live burst estimates and change reporting | 10,145,008 |
 | Completed bursts and policy pinning | 10,194,784 |
+| Request variance checks and durable SQLite state | 11,273,808 |
 
 For a diagnostics build, add `-p:EventSourceSupport=true -p:MetricsSupport=true` to the publish command. For a size breakdown add `-p:IlcGenerateMapFile=true` and inspect `reflex-proxy.map.xml` under `obj/Release`. Symbols that name YARP account for about 146 KB in the final map. Shared framework code and inlined code cannot be attributed by that count.
+
+## What survives a restart
+
+Keep the working directory across deployments. If you mount the JSON files read-only, point `REFLEX_STATE_DIR` at a persistent, writable directory. One proxy owns each database. Reflex uses system SQLite (on Debian or Ubuntu install `libsqlite3-0`, on RPM systems `sqlite-libs`, on macOS and Windows use the OS library).
+
+| File | Restored on startup |
+|---|---|
+| `reflex.db` in the state directory (default current directory) | Learning samples, partially discovered route families, response counts, request formats, size samples and the rolling distribution of successful bursts |
+| `reflex.proposed.json` | Proposed rules for preview |
+| `reflex.json` | Approved rules for enforcement |
+
+A checkpoint belongs to one origin, grouping and mode. Preview and enforcement each keep their own estimates for each exact policy digest. Changing the file starts a separate estimate. Returning to the original bytes resumes its history. Learning retains the first 100 peaks per group and keeps updating the recent estimate. Use `learn --fresh` for an independent calibration. This leaves existing JSON files in place until there's enough evidence to propose a replacement. Approval always remains explicit.
+
+Reflex saves changes every 30 seconds and after draining on shutdown. A forced stop loses observations since the last successful checkpoint. Write failures produce a warning and retry. Startup fails if the store cannot be opened. Open requests, per-second budgets and the console summary start afresh. On a first upgrade from a JSON-only version, existing policies still work. Prior in-memory samples cannot be recovered.
+
+The `history` table keeps seven days of hourly summaries, pruned on writes. Each row includes request and refusal counts for the interval and the last available per-group estimates in `trends`. Preview counts hypothetical refusals. Hours use the checkpoint time. To check a change over several runs, open the database with SQLite and run
+
+```sql
+SELECT datetime(hour_utc, 'unixepoch') AS hour, mode, substr(policy,1,12) AS revision,
+       requests, refusals, trends
+FROM history WHERE mode = 'enable' ORDER BY hour_utc DESC LIMIT 24;
+```
+
 
 ## Booking simulation
 

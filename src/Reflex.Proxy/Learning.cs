@@ -8,18 +8,19 @@ internal sealed class Learning(string origin, string grouping)
     public const string Approved = "reflex.json";
     public const string Inventory = "reflex.inventory.json";
     public readonly Dictionary<string, RouteState> Routes = new();
-    private readonly Dictionary<string, RouteState> _candidates = new();
+    public readonly Dictionary<string, RouteState> Candidates = new();
     public readonly Dictionary<string, string> Aliases = new();
     private readonly HashSet<string> _protectedPaths = new();
     public RateLimits Limits = new();
     public long Skipped;
+    public string PolicyDigest { get; private set; } = "";
 
     // Called under the same lock as the individual route's admission.
     public RouteState? Candidate(string route)
     {
         if (Discovery.Family(route) is not { } name) return null;
-        if (!_candidates.TryGetValue(name, out var state))
-            _candidates.Add(name, state = new RouteState { Members = new() });
+        if (!Candidates.TryGetValue(name, out var state))
+            Candidates.Add(name, state = new RouteState { Members = new() });
         state.Members!.Add(route);
         state.Requests++;
         return state;
@@ -29,7 +30,7 @@ internal sealed class Learning(string origin, string grouping)
     {
         if (Routes.Count == 0) return;
         Save(Inventory, Serialize(out _));
-        foreach (var (name, state) in _candidates)
+        foreach (var (name, state) in Candidates)
         {
             var kind = name.EndsWith("/{slug}", StringComparison.Ordinal) ? "page" : "resource";
             if (state.Members!.Count < 5 || state.Responses.GetValueOrDefault(kind) != state.Requests) continue;
@@ -132,7 +133,7 @@ internal sealed class Learning(string origin, string grouping)
         if (file.Length > 8_388_608) throw new FormatException("Policy exceeds 8 MiB.");
         var bytes = new byte[(int)file.Length];
         file.ReadExactly(bytes);
-        var digest = Convert.ToHexString(SHA256.HashData(bytes));
+        var digest = PolicyDigest = Convert.ToHexString(SHA256.HashData(bytes));
         if (expected != null && !digest.Equals(expected, StringComparison.OrdinalIgnoreCase))
             throw new FormatException("Policy SHA-256 mismatch. Check the reviewed file.");
         using var data = JsonDocument.Parse(bytes, new JsonDocumentOptions { AllowDuplicateProperties = false, MaxDepth = 12 });

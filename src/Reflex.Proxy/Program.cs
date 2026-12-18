@@ -8,7 +8,8 @@ if (args is ["--help"] or ["-h"] or ["help"])
         Reflex | Behavioural WAF. Discover your routes and preview firewall decisions.
         Run reflex-proxy to learn, or preview an existing policy. Stop with Ctrl+C.
 
-        learn     Discover routes and collect concurrency samples.
+        learn     Resume discovery from reflex.db. Use learn --fresh to reset learning.
+        Set REFLEX_STATE_DIR for a separate writable state directory.
         observe   Preview the proposal or fall back to the approved policy.
         approve   Save the proposal. Replacing a different policy requires its proposed SHA-256.
         Set REFLEX_LOCKDOWN to the approved SHA-256 to require that exact policy with enable.
@@ -19,7 +20,7 @@ if (args is ["--help"] or ["-h"] or ["help"])
         """);
     return 0;
 }
-if (args is not ([] or ["learn"] or ["observe"] or ["approve"] or ["approve", _] or ["enable"]))
+if (args is not ([] or ["learn"] or ["learn", "--fresh"] or ["observe"] or ["approve"] or ["approve", _] or ["enable"]))
 {
     Console.Error.WriteLine("Unknown command. Run reflex-proxy --help.");
     return 2;
@@ -66,8 +67,13 @@ catch (Exception ex) when (ex is IOException or FormatException or InvalidOperat
 }
 
 var limits = policy.Limits;
-var rates = new RequestRates(limits);
-var hits = new long[4];
+using var store = new StateStore(origin, grouping, mode, policy.PolicyDigest);
+try { store.Open(policy, args is ["learn", "--fresh"]); }
+catch (Exception ex)
+{
+    Console.Error.WriteLine($"Cannot open Reflex state. Check REFLEX_STATE_DIR and SQLite. {ex.Message}");
+    return 2;
+}
 Console.WriteLine($"Reflex | http://127.0.0.1:8090 -> {origin} | grouping: {grouping}");
 Console.WriteLine(mode switch
 {
@@ -98,234 +104,31 @@ using var client = new HttpMessageInvoker(new SocketsHttpHandler
     ConnectTimeout = TimeSpan.FromSeconds(5),
     PooledConnectionLifetime = TimeSpan.FromMinutes(5)
 });
-var config = new ForwarderRequestConfig { ActivityTimeout = TimeSpan.FromSeconds(60) };
-var gate = new Lock();
-var newRoutes = new Dictionary<string, long>();
-var notices = 0;
-var examples = new Dictionary<(string Route, int Status), string>();
-long deferred = 0, capacity = 0, failures = 0, methods = 0, sizes = 0, formats = 0, extreme = 0;
-app.Run(async context =>
+var firewall = new Firewall(policy, learning, enabled, trusted, byIp, cookie, uri, origin, forwarder, client);
+app.Run(firewall.HandleAsync);
+await app.StartAsync();
+var shutdown = app.WaitForShutdownAsync();
+using var timer = new PeriodicTimer(TimeSpan.FromSeconds(30));
+while (!shutdown.IsCompleted)
 {
-    var request = context.Request;
-    if (request.Host.Host != "127.0.0.1" && !string.Equals(request.Host.Host, "localhost", StringComparison.OrdinalIgnoreCase) || HttpMethods.IsConnect(request.Method) ||
-        request.Headers.ContainsKey("Upgrade"))
+    var tick = timer.WaitForNextTickAsync().AsTask();
+    if (await Task.WhenAny(shutdown, tick) == shutdown) break;
+    try { firewall.Save(store); }
+    catch (Exception ex) when (ex is IOException or Microsoft.Data.Sqlite.SqliteException)
     {
-        context.Response.StatusCode = 400;
-        return;
-    }
-    var route = Discovery.Route(request);
-    if (!learning && route != null) route = policy.Aliases.GetValueOrDefault(route, route);
-    var address = context.Connection.RemoteIpAddress ?? IPAddress.None;
-    if (trusted && request.Headers["X-Reflex-Client-IP"] is { Count: 1 } ips && IPAddress.TryParse(ips[0], out var ip))
-        address = ip;
-    RouteState? state = null;
-    lock (gate)
-    {
-        if (route != null && !policy.Routes.TryGetValue(route, out state) && learning && policy.Routes.Count < Discovery.MaxRoutes)
-            policy.Routes.Add(route, state = new RouteState());
-        if (state is null)
-        {
-            policy.Skipped++;
-            if (!learning && route != null && (newRoutes.TryGetValue(route, out var n) || newRoutes.Count < 64))
-                newRoutes[route] = n + 1;
-        }
-        else state.Requests++;
-    }
-    var hit = rates.Check(address, route, state?.Rate);
-    if (hit != RateLimitHit.None)
-    {
-        Interlocked.Increment(ref hits[(int)hit]);
-        if (enabled)
-        {
-            Refuse(context, hit == RateLimitHit.Ip);
-            return;
-        }
-    }
-
-    var format = RequestProfile.Format(request);
-    var declaredBytes = request.ContentLength;
-    var rejection = learning || hit != RateLimitHit.None ? 0 : policy.CheckRequest(route, state, request, format);
-    if (rejection != 0)
-    {
-        lock (gate)
-        {
-            if (examples.Count < 10 && !examples.ContainsKey((route!, rejection)))
-                examples[(route!, rejection)] = rejection switch
-                {
-                    403 => "method outside the reviewed operations",
-                    413 => $"declared {declaredBytes} bytes, limit {state!.Request.MaxDeclaredBytes}",
-                    _ => $"format {format}, expected {string.Join(", ", state!.Request.Formats)}"
-                };
-        }
-        if (rejection == 403) Interlocked.Increment(ref methods);
-        else if (rejection == 413) Interlocked.Increment(ref sizes);
-        else Interlocked.Increment(ref formats);
-        if (enabled)
-        {
-            context.Response.StatusCode = rejection;
-            return;
-        }
-    }
-
-    Observation entry = default, sibling = default;
-    RouteState? family = null;
-    var forwarded = false;
-    var label = "";
-    if (state != null)
-    {
-        var identity = Identify(request, address);
-        var key = identity.Key;
-        label = identity.Group;
-        lock (gate)
-        {
-            var group = key == null ? null : state.Group(identity.Group, learning);
-            var active = group?.Count(key!) ?? 0;
-            var above = group?.Limit is int peak && active >= peak;
-            if (group?.Limit != null) state.Assessed++;
-            if (above) state.Above++;
-            var defer = above && state.Busy >= state.Pressure;
-            var farAbove = state.Request.Block && group?.Limit is int limit && active + 1L > 4L * limit;
-            if (hit == RateLimitHit.None && rejection == 0 && farAbove)
-            {
-                extreme++;
-                if (examples.Count < 10 && !examples.ContainsKey((route!, 429)))
-                    examples[(route!, 429)] = $"concurrent {active + 1}, limit {4L * group!.Limit} for {label}";
-                state.Refused++;
-                if (enabled)
-                {
-                    Refuse(context, true);
-                    return;
-                }
-            }
-            else if (hit == RateLimitHit.None && rejection == 0 && !learning && state.Groups.Count > 0 && (defer || state.Busy >= state.Capacity))
-            {
-                if (defer) deferred++;
-                else capacity++;
-                state.Refused++;
-                if (enabled)
-                {
-                    Refuse(context, defer);
-                    return;
-                }
-            }
-            entry = state.Begin(group, key, learning && byIp);
-            if (learning && policy.Candidate(route!) is { } candidate)
-            {
-                family = candidate;
-                sibling = family.Begin(key == null ? null : family.Group(identity.Group, true), key, byIp);
-            }
-        }
-    }
-    try
-    {
-        var headers = request.Headers;
-        foreach (var name in headers.Keys.Where(IsForwardingHeader).ToArray()) headers.Remove(name);
-        request.Host = new HostString(uri.Authority);
-        var error = await forwarder.SendAsync(context, origin, client, config, HttpTransformer.Empty);
-        forwarded = error == ForwarderError.None;
-        if (!forwarded) Interlocked.Increment(ref failures);
-    }
-    finally
-    {
-        if (state != null)
-        {
-            string? notice = null;
-            var kind = forwarded ? Discovery.Kind(context.Response) : "forwardingError";
-            lock (gate)
-            {
-                var success = forwarded && context.Response.StatusCode is >= 200 and < 300;
-                if (learning && success)
-                {
-                    state.Request.Record(format, declaredBytes);
-                    family?.Request.Record(format, declaredBytes);
-                }
-                state.End(entry, kind, success, learning);
-                family?.End(sibling, kind, success, learning);
-                if (notices < 10 && entry.Group is { DriftReported: false, Limit: int limit, Recent: { } live } observed &&
-                    live.UsualPeak is int recent && (recent != limit || recent == BurstBaseline.Overflow))
-                {
-                    notices++;
-                    observed.DriftReported = true;
-                    notice = $"Review {route} [{label}]: policy peak {limit}, recent burst p95 {recent}{(recent == BurstBaseline.Overflow ? "+" : "")}. Policy unchanged.";
-                }
-            }
-            if (notice != null) Console.WriteLine(notice);
-        }
-    }
-});
-await app.RunAsync();
-var sample = rates.Snapshot();
-var refused = hits[1] + hits[2] + hits[3] + deferred + capacity + methods + sizes + formats + extreme;
-Console.WriteLine($"{(enabled ? "Refused" : "Would refuse")} {refused} of {sample.Requests} requests{(learning ? " (rates only during learning)" : "")}.");
-Console.WriteLine($"Peak arrivals in one second: IP {(sample.IpSampleLimited ? "at least " : "")}{sample.PeakIp}/{limits.PerIp}, busiest endpoint {sample.PeakEndpoint}, global {sample.PeakGlobal}/{limits.Global}.");
-Console.WriteLine($"{(enabled ? "Actual" : "Preview")} rate limits: {hits[1]} IP (429), {hits[2]} endpoint (503), {hits[3]} global (503). Forwarding errors: {failures}.");
-if (!learning)
-    Console.WriteLine($"{(enabled ? "Blocked" : "Would block")} for variance: {methods} method (403), {sizes} size (413), {formats} format (415), {extreme} over 4x peak (429).");
-foreach (var ((route, status), reason) in examples)
-    Console.WriteLine($"{status} {route}: {reason}.");
-// Summarise after drain. These observations never participate in admission.
-var reports = 0;
-foreach (var (name, state) in policy.Routes)
-{
-    foreach (var (label, group) in state.Groups)
-    {
-        if (group.Recent?.UsualPeak is not int recent) continue;
-        var reference = learning ? EndpointBaseline.UsualPeak(group.Peaks.Values.Order().ToArray()) : group.Limit;
-        if (reference == null || reference == recent && recent != BurstBaseline.Overflow) continue;
-        if (++reports <= 10)
-            Console.WriteLine($"Review {name} [{label}]: policy peak {reference}, recent burst p95 {recent}{(recent == BurstBaseline.Overflow ? "+" : "")} ({group.Recent.Samples} successful bursts).");
-    }
-    if (learning) continue;
-    foreach (var (kind, count) in state.Responses)
-    {
-        if (kind is not ("page" or "json" or "resource") || state.KnownKinds.Contains(kind)) continue;
-        if (++reports <= 10) Console.WriteLine($"Review {name}: new response kind {kind} ({count}).");
+        Console.Error.WriteLine($"Checkpoint failed. Will retry. {ex.Message}");
     }
 }
-if (reports > 10) Console.WriteLine($"{reports - 10} more changes.");
-foreach (var (name, count) in newRoutes.OrderByDescending(x => x.Value).Take(5))
-    Console.WriteLine($"Outside policy: {name} ({count}).");
-if (learning)
+await shutdown;
+try
 {
-    try { policy.Finish(); }
-    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-    {
-        Console.Error.WriteLine($"Could not save discovery. {ex.Message}");
-        return 2;
-    }
+    firewall.Save(store);
+    firewall.Report(preview);
+    if (learning) policy.Finish();
 }
-else
+catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException)
 {
-    Console.WriteLine($"{(enabled ? "Actual" : "Preview")} concurrency limits: 429: {deferred}, 503: {capacity}. Outside inventory: {policy.Skipped}.");
-    foreach (var (name, state) in policy.Routes.Where(r => r.Value.Requests > 0).OrderByDescending(r => r.Value.Refused).Take(10))
-        Console.WriteLine($"{name}: {state.Requests} requests, {state.Assessed} assessed, {state.Above} above peak, {state.Refused} concurrency refusals.");
-    if (!enabled && policy.Routes.Values.All(x => x.Assessed == 0))
-        Console.WriteLine("No assessed traffic. Check grouping and route coverage before enabling.");
-    else if (!enabled && preview == Learning.Proposal)
-        Console.WriteLine("If the impact is acceptable, run reflex-proxy approve, then reflex-proxy enable.");
+    Console.Error.WriteLine($"Could not save Reflex state. {ex.Message}");
+    return 2;
 }
 return 0;
-
-static bool IsForwardingHeader(string name) => name.Equals("Forwarded", StringComparison.OrdinalIgnoreCase)
-    || name.StartsWith("X-Forwarded-", StringComparison.OrdinalIgnoreCase)
-    || name.StartsWith("X-Reflex-", StringComparison.OrdinalIgnoreCase)
-    || name.Equals("X-Real-IP", StringComparison.OrdinalIgnoreCase);
-
-static void Refuse(HttpContext context, bool perClient)
-{
-    context.Response.StatusCode = perClient ? 429 : 503;
-    context.Response.Headers.RetryAfter = "1";
-}
-
-(string Group, string? Key) Identify(HttpRequest request, IPAddress address)
-{
-    if (byIp) return ("all", address.ToString());
-    if (!trusted)
-        return ("all", request.Cookies.TryGetValue(cookie!, out var value) && value.Length is > 0 and <= 1024
-            ? Discovery.Digest(value) : null);
-    var label = request.Headers["X-Reflex-Workflow"].ToString();
-    if (label.Length is 0 or > 48 || !label.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_'))
-        return ("", null);
-    return (label, request.Headers["X-Reflex-Visit"] is { Count: 1 } values && values[0] is { Length: > 0 and <= 128 } id
-        ? Discovery.Digest(id) : null);
-}

@@ -6,7 +6,7 @@ using Reflex;
 internal sealed class RequestProfile
 {
     public readonly HashSet<string> Formats = new();
-    private readonly List<long> _lengths = new();
+    public readonly List<long> Lengths = new();
     public long Successes;
     public long? MaxDeclaredBytes;
     public bool Block;
@@ -34,7 +34,7 @@ internal sealed class RequestProfile
     {
         Successes++;
         Formats.Add(format);
-        if (length > 0 && _lengths.Count < EndpointBaseline.Window) _lengths.Add(length.Value);
+        if (length > 0 && Lengths.Count < EndpointBaseline.Window) Lengths.Add(length.Value);
     }
 
     public void Write(Utf8JsonWriter json, bool ready)
@@ -45,10 +45,10 @@ internal sealed class RequestProfile
         json.WriteStartArray("formats");
         foreach (var format in Formats.Order(StringComparer.Ordinal)) json.WriteStringValue(format);
         json.WriteEndArray();
-        if (_lengths.Count >= EndpointBaseline.Minimum)
+        if (Lengths.Count >= EndpointBaseline.Minimum)
         {
-            _lengths.Sort();
-            var p95 = _lengths[(int)Math.Ceiling(.95 * _lengths.Count) - 1];
+            Lengths.Sort();
+            var p95 = Lengths[(int)Math.Ceiling(.95 * Lengths.Count) - 1];
             json.WriteNumber("maxDeclaredBytes", Math.Max(4096L, Math.Min(long.MaxValue / 4, p95) * 4));
         }
         json.WriteEndObject();
