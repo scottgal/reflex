@@ -71,6 +71,7 @@ internal sealed class RouteState
     public Dictionary<string, long> Responses { get; } = new();
     public Dictionary<string, GroupState> Groups { get; } = new();
     public int? Rate;
+    public bool DeferUnseen;
     public BanRule? Ban;
     public readonly Dictionary<int, long> StatusCodes = new();
 

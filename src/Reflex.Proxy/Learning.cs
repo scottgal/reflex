@@ -160,7 +160,7 @@ internal sealed class Learning(string origin, string grouping)
         foreach (var route in routes.EnumerateObject())
         {
             if (Routes.Count >= Discovery.MaxRoutes) throw new FormatException("Too many routes.");
-            CheckNames(route.Value, "request", "members", "requests", "unlinked", "outsideSample", "responses", "statusCodes", "groups", "rate", "pressure", "capacity", "ban");
+            CheckNames(route.Value, "request", "members", "requests", "unlinked", "outsideSample", "responses", "statusCodes", "groups", "rate", "pressure", "capacity", "ban", "deferUnseen");
             var state = new RouteState();
             if (route.Value.TryGetProperty("request", out var profile)) state.Request.Read(profile);
             foreach (var response in route.Value.GetProperty("responses").EnumerateObject())
@@ -217,6 +217,13 @@ internal sealed class Learning(string origin, string grouping)
                 if (grouping != "ingress" && group.Name != "all") throw new FormatException("Unexpected group.");
                 state.Groups.Add(group.Name, new GroupState { Limit = Positive(value, "usualPeak") });
                 ready++;
+            }
+            if (route.Value.TryGetProperty("deferUnseen", out var defer) && defer.GetBoolean())
+            {
+                if (grouping == "ip" || !route.Name.StartsWith("GET ", StringComparison.Ordinal) ||
+                    state.Groups.Count == 0 || !root.TryGetProperty("transitions", out var pairs) || pairs.GetArrayLength() == 0)
+                    throw new FormatException("deferUnseen requires a reviewed GET with visit transitions.");
+                state.DeferUnseen = true;
             }
             if (state.Request.Block)
             {
@@ -292,7 +299,7 @@ internal sealed class Learning(string origin, string grouping)
                 Console.WriteLine($"Removed route: {old.Name}");
                 continue;
             }
-            foreach (var field in new[] { "rate", "pressure", "capacity", "ban" })
+            foreach (var field in new[] { "rate", "pressure", "capacity", "ban", "deferUnseen" })
                 Change($"{old.Name} {field}", Value(old.Value, field), Value(current, field));
             if (old.Value.TryGetProperty("request", out var prior) && current.TryGetProperty("request", out var later))
             {

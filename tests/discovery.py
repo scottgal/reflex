@@ -457,6 +457,63 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Site) as site, tempfile.TemporaryDire
                 assert request(last, visit=key) == 200
     assert 'Review transition' not in overlapping[0]
     assert approved.read_bytes() == proposal.read_bytes()
+    # Leave one slot free. Only an unfamiliar approach to the busy GET
+    # should trigger the optional one-second backoff.
+    target = data['routes']['GET /download/{id}']
+    target.update(pressure=1, capacity=2)
+    for opt_in, mode, departures, arrivals in [
+            (False, 'enable', 20, 20), (True, 'observe', 19, 20), (True, 'observe', 20, 19),
+            (True, 'observe', 20, 20), (True, 'enable', 20, 20)]:
+        data['transitions'][0]['count'] = departures
+        data['transitions'][1]['count'] = arrivals
+        expect_defer = opt_in and min(departures, arrivals) >= 20
+        if opt_in:
+            target['deferUnseen'] = True
+        proposal.write_text(json.dumps(data))
+        if mode == 'enable':
+            command('approve', hashlib.sha256(proposal.read_bytes()).hexdigest())
+        with running(mode) as trace:
+            assert request('/data/77', visit='familiar') == request('/download/77', visit='familiar') == 200
+            assert request('/shelf', visit='quiet') == request('/download/77', visit='quiet') == 200
+            release.clear()
+            with ThreadPoolExecutor(1) as pool:
+                held = pool.submit(request, '/download/1?hold', visit='other')
+                try:
+                    assert arrived.acquire(timeout=3)
+                    assert request('/data/77', visit='known') == request('/download/77', visit='known') == 200
+                    assert request('/download/77') == 200
+                    assert request('/shelf', visit='new') == 200
+                    before = len(received)
+                    if mode == 'enable' and expect_defer:
+                        assert request('/download/77', visit='new', retry=1) == 429
+                        assert len(received) == before
+                    else:
+                        assert request('/download/77', visit='new') == 200
+                        assert len(received) == before + 1
+                finally:
+                    release.set()
+                assert held.result() == 200
+            assert request('/download/77', visit='new') == 200
+        assert ('unseen under pressure' in trace[0]) == expect_defer
+        if expect_defer:
+            assert 'GET /shelf -> GET /download/{id}' in trace[0]
+            assert '1 for transitions unseen under pressure' in trace[0]
+            assert 'concurrency limits: 429: 1, 503: 0' in trace[0]
+    with running('enable') as full:
+        release.clear()
+        with ThreadPoolExecutor(2) as pool:
+            held = [pool.submit(request, '/download/1?hold', visit=k) for k in ('one', 'two')]
+            try:
+                assert all(arrived.acquire(timeout=3) for _ in held)
+                assert request('/data/77', visit='familiar') == 200
+                assert request('/download/77', visit='familiar', retry=1) == 503
+                assert request('/shelf', visit='full') == 200
+                assert request('/download/3', visit='full', retry=1) == 503
+            finally:
+                release.set()
+            assert all(h.result() == 200 for h in held)
+    assert 'unseen under pressure' not in full[0]
+    del target['deferUnseen']
     data['transitions'][0]['count'] = 19
     proposal.write_text(json.dumps(data))
     with running('observe') as sparse:

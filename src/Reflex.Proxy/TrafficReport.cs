@@ -40,6 +40,8 @@ internal sealed partial class Firewall
             Console.WriteLine($"Outside policy: {name} ({count}).");
         policy.Sequences.Report(learning);
         if (learning) return;
+        if (unseenDeferred > 0)
+            Console.WriteLine($"Of the concurrency 429s, {unseenDeferred} for transitions unseen under pressure.");
         Console.WriteLine($"Temporary bans: {banned} {(enabled ? "blocked" : "would block")} (429), {untrackedFailures} failures outside tracking capacity.");
         Console.WriteLine($"{(enabled ? "Actual" : "Preview")} concurrency limits: 429: {deferred}, 503: {capacity}. Outside inventory: {policy.Skipped}.");
         foreach (var (name, state) in policy.Routes.Where(r => r.Value.Requests > 0).OrderByDescending(r => r.Value.Refused).Take(10))

@@ -119,11 +119,23 @@ For example, if all 20 observed departures from the shelf went to a detail page,
 
     Review transition [all]: GET /shelf -> GET /download/{id} (0 of 20 reviewed departures, 1 this run).
 
-Only previously unseen pairs with at least 20 sampled departures from that source in that group qualify. A visit may contribute more than once. Check for new shortcuts, caching and changes to the UI. These observations never trigger refusals or update the reviewed counts. Only the first ten distinct examples have separate counters per run.
+Only previously unseen pairs with at least 20 sampled departures from that source in that group qualify. A visit may contribute more than once. Check for new shortcuts, caching and changes to the UI. The reviewed counts stay fixed. By default this is report-only. Only the first ten distinct examples have separate counters per run.
 
 Reflex pairs completed 2xx HTML and JSON steps. A successful intervening resource such as CSS carries the previous route forward. A failed, refused or untracked step with the same visit key breaks the chain. A request arriving before the preceding one finishes has no completed predecessor to use. Requests without a key are invisible to the sequence tracker.
 
 At most 1,024 visit entries are held in memory. They expire after 15 minutes between arrivals and disappear on restart. Learning freezes transition counts at 1,024 distinct pairs and reports the limit. Check coverage before approving. SQLite retains the learning counts across runs. A new learning sample starts with `learn --fresh`.
+
+### Defer an unfamiliar step under pressure
+
+Only consider this for a GET your client can retry. Inside that operation in `reflex.proposed.json`, add `"deferUnseen": true`. Preview before approving. The default is off. It needs visit grouping, a reviewed group for the destination and transition counts. It uses the existing pressure and capacity settings.
+
+Suppose customers normally go from shelf to details to download. While the download route is at or above pressure but below capacity, a direct shelf-to-download request can get 429 with `Retry-After: 1`. This decision uses the previous completed step and the **requested** destination. Reflex cannot know the response yet.
+
+- Within the same group require at least 20 observed departures from the source, 20 arrivals at the destination and zero examples of that pair. A sample frozen at 1,024 pairs disables this rule.
+- A missing predecessor, overlapping request or unlinked visit gives no basis for this deferral. Ordinary concurrency, capacity and other rules still apply.
+- Preview forwards the request and reports what would have happened. In enforcement the refusal breaks the sequence. A retry is assessed afresh. Reflex does not queue a request, reserve a slot or add a temporary ban.
+
+A legitimate new shortcut can trigger the rule. Compare preview counts against feedback from the application before committing to it. If your site relies on direct downloads from browsers that won't retry, leave the option off.
 
 ### Check it locally
 
@@ -161,6 +173,7 @@ Apple Silicon, .NET 10.0.16, Release NativeAOT. Sizes are for the executable alo
 | Exact status counts and per-operation temporary blocks | 11,356,896 |
 | Directory profiles and probe rules | 11,373,472 |
 | Visit transition learning and review | 11,456,352 |
+| Optional transition backoff under pressure | 11,472,864 |
 
 For a diagnostics build, add `-p:EventSourceSupport=true -p:MetricsSupport=true` to the publish command. For a size breakdown add `-p:IlcGenerateMapFile=true` and inspect `reflex-proxy.map.xml` under `obj/Release`. Symbols that name YARP account for about 146 KB in the final map. Shared framework code and inlined code cannot be attributed by that count.
 

@@ -35,7 +35,7 @@ Point Reflex at one HTTP application and use it through the proxy. It builds an 
 
 In the [discovery test](tests/discovery.py), a client opens 40 different articles in pairs. Each URL sees a single request. Across those URLs the site handles **two requests at once, twenty times**. Reflex measures that overlap as it happens and proposes a shared baseline for the observed pages. You can inspect which paths it grouped together before approving it.
 
-With a visit cookie or trusted visit reference, Reflex also learns [which routes usually follow each other](docs/guide.md#learning-route-transitions). It reports unfamiliar steps for review. Order alone never blocks a request.
+With a visit cookie or trusted visit reference, Reflex also learns [which routes usually follow each other](docs/guide.md#learning-route-transitions). It reports unfamiliar steps for review. Order alone never blocks a request. For a busy GET you can opt into [one-second backoff for unfamiliar approaches](docs/guide.md#defer-an-unfamiliar-step-under-pressure).
 
 **Learning survives restarts.** Ten samples today and ten tomorrow reach the same 20-sample threshold. Reflex keeps its learning and rolling estimates in [SQLite](docs/guide.md#what-survives-a-restart) (`reflex.db`). You review and approve a separate JSON policy.
 

@@ -12,6 +12,7 @@ internal sealed class Transitions(TimeProvider clock)
     private readonly Dictionary<(string Group, string Source, string Target), long> _counts = new();
     private readonly Dictionary<(string Group, string Source), long> _departures = new();
     private readonly Dictionary<(string Group, string Source, string Target), long> _unseen = new();
+    private readonly Dictionary<(string Group, string Target), long> _arrivals = new();
     private long _extra;
 
     public sealed class Step(string key, string group, long arrived, string? previous)
@@ -52,6 +53,17 @@ internal sealed class Transitions(TimeProvider clock)
         return step;
     }
 
+    // Admission has no response yet. Require evidence at both ends of the
+    // proposed pair and skip a sample frozen at the storage limit.
+    public bool ShouldDefer(Step step, string target) =>
+        _counts.Count < MaxPairs && step.Previous is { } from &&
+        _arrivals.GetValueOrDefault((step.Group, target)) >= EndpointBaseline.Minimum &&
+        Unseen(step.Group, from, target);
+
+    private bool Unseen(string group, string from, string to) =>
+        !_counts.ContainsKey((group, from, to)) &&
+        _departures.GetValueOrDefault((group, from)) >= EndpointBaseline.Minimum;
+
     public void Complete(Step step, string route, string kind, bool learning)
     {
         if (kind == "resource")
@@ -69,7 +81,7 @@ internal sealed class Transitions(TimeProvider clock)
             // Freeze the whole sample at capacity to preserve the denominator.
             if (_counts.Count < MaxPairs) _counts[pair] = _counts.GetValueOrDefault(pair) + 1;
         }
-        else if (!_counts.ContainsKey(pair) && _departures.GetValueOrDefault((step.Group, from)) >= EndpointBaseline.Minimum)
+        else if (Unseen(step.Group, from, route))
         {
             if (_unseen.TryGetValue(pair, out var count) || _unseen.Count < 10) _unseen[pair] = count + 1;
             else _extra++;
@@ -102,6 +114,8 @@ internal sealed class Transitions(TimeProvider clock)
             throw new FormatException("Invalid or duplicate transition.");
         var key = (pair.Group, pair.Source);
         _departures[key] = checked(_departures.GetValueOrDefault(key) + pair.Count);
+        var destination = (pair.Group, pair.Target);
+        _arrivals[destination] = checked(_arrivals.GetValueOrDefault(destination) + pair.Count);
     }
 
     public void Write(Utf8JsonWriter json)

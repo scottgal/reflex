@@ -12,7 +12,7 @@ internal sealed partial class Firewall(Learning policy, bool learning, bool enab
     private readonly Dictionary<string, long> newRoutes = new();
     private int notices;
     private readonly Dictionary<(string Route, int Status), string> examples = new();
-    private long probes, extensionBlocks;
+    private long probes, extensionBlocks, unseenDeferred;
     private long banned, untrackedFailures, deferred, capacity, failures, methods, sizes, formats, extreme;
 
     private long Refusals => probes + extensionBlocks + banned + hits[1] + hits[2] + hits[3] + deferred + capacity + methods + sizes + formats + extreme;
@@ -182,7 +182,16 @@ internal sealed partial class Firewall(Learning policy, bool learning, bool enab
                         return;
                     }
                 }
-                else if (admitted && !learning && state.Groups.Count > 0 && (defer || state.Busy >= state.Capacity))
+                else if (admitted && state.DeferUnseen && !defer && group?.Limit != null &&
+                         state.Busy >= state.Pressure && state.Busy < state.Capacity &&
+                         step != null && policy.Sequences.ShouldDefer(step, normalized!))
+                {
+                    unseenDeferred++;
+                    if (examples.Count < 10)
+                        examples[($"{step.Previous} -> {normalized}", 429)] = $"unseen under pressure ({state.Busy} busy, group {label})";
+                    defer = true;
+                }
+                if (admitted && !learning && state.Groups.Count > 0 && (defer || state.Busy >= state.Capacity))
                 {
                     if (defer) deferred++;
                     else capacity++;
