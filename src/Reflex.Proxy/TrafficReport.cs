@@ -37,9 +37,13 @@ internal sealed partial class Firewall
         foreach (var (name, count) in newRoutes.OrderByDescending(x => x.Value).Take(5))
             Console.WriteLine($"Outside policy: {name} ({count}).");
         if (learning) return;
+        Console.WriteLine($"Temporary bans: {banned} {(enabled ? "blocked" : "would block")} (429), {untrackedFailures} failures outside tracking capacity.");
         Console.WriteLine($"{(enabled ? "Actual" : "Preview")} concurrency limits: 429: {deferred}, 503: {capacity}. Outside inventory: {policy.Skipped}.");
         foreach (var (name, state) in policy.Routes.Where(r => r.Value.Requests > 0).OrderByDescending(r => r.Value.Refused).Take(10))
-            Console.WriteLine($"{name}: {state.Requests} requests, {state.Assessed} assessed, {state.Above} above peak, {state.Refused} concurrency refusals.");
+        {
+            var statuses = string.Join(", ", state.StatusCodes.OrderBy(x => x.Key).Select(x => $"{x.Key}={x.Value}"));
+            Console.WriteLine($"{name}: {state.Requests} requests, {state.Assessed} assessed, {state.Above} above peak, {state.Refused} concurrency refusals. Origin totals: {statuses}.");
+        }
         if (!enabled && policy.Routes.Values.All(x => x.Assessed == 0))
             Console.WriteLine("No assessed traffic. Check grouping and route coverage before enabling.");
         else if (!enabled && preview == Learning.Proposal)

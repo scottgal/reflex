@@ -21,7 +21,7 @@ These checks use request metadata. They cannot establish that the contents of a 
 
 Suppose one client usually runs at most two exports at once. A third can go through when there’s room. At eight busy workers the proxy can defer it with 429 while accepting the first request from another client. A ninth simultaneous request from the same client exceeds four times its usual peak and is blocked even without a pressure signal.
 
-The proxy also has independent per-IP, per-endpoint and global rate limits.
+Reflex also counts the exact status codes returned by your application. You can [temporarily block a client on one operation](docs/guide.md#temporary-blocks) after repeated failures, for example five 401s in a minute on a login endpoint. This is opt-in. The proxy also has independent per-IP, per-endpoint and global rate limits.
 
 ## What it learns
 

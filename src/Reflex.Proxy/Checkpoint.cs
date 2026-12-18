@@ -2,18 +2,19 @@ using System.Text.Json.Serialization;
 using Reflex;
 
 // Only completed peaks and observations cross the process boundary. Never restore
-// open connections, active requests, rate windows or policy decisions from SQLite.
-internal sealed record Checkpoint(long Skipped, SavedRoute[] Routes)
+// open connections, active requests, per-second budgets or policy settings from SQLite.
+internal sealed record Checkpoint(long Skipped, SavedRoute[] Routes, FailureSnapshot? Failures)
 {
     public static Checkpoint Capture(Learning policy, bool learning)
     {
         var routes = policy.Routes.Concat(policy.Candidates)
             .Select(pair => SavedRoute.Capture(pair.Key, pair.Value, learning)).ToArray();
-        return new(policy.Skipped, routes);
+        return new(policy.Skipped, routes, policy.Failures.Capture(DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
     }
 
     public void Restore(Learning policy, bool learning)
     {
+        if (!learning && Failures != null) policy.Failures.Restore(Failures, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
         if (learning) policy.Skipped = Skipped;
         foreach (var route in Routes) route.Restore(policy, learning);
     }
@@ -21,14 +22,14 @@ internal sealed record Checkpoint(long Skipped, SavedRoute[] Routes)
 
 internal sealed record SavedRoute(string Name, string[]? Members, long Requests, long Unlinked,
     long OutsideSample, Dictionary<string, long> Responses, long Successes, string[] Formats,
-    long[] Lengths, Dictionary<string, SavedGroup> Groups)
+    long[] Lengths, Dictionary<string, SavedGroup> Groups, Dictionary<int, long>? StatusCodes)
 {
     public static SavedRoute Capture(string name, RouteState state, bool learning) =>
         new(name, state.Members?.ToArray(), state.Requests, state.Unlinked, state.OutsideSample,
             new(state.Responses), state.Request.Successes, state.Request.Formats.ToArray(),
             state.Request.Lengths.ToArray(), state.Groups.ToDictionary(p => p.Key, p =>
                 new SavedGroup(learning ? new(p.Value.Peaks) : new(), p.Value.Recent?.Samples ?? 0,
-                    p.Value.Recent?.Snapshot(), p.Value.Recent?.UsualPeak)));
+                    p.Value.Recent?.Snapshot(), p.Value.Recent?.UsualPeak)), new(state.StatusCodes));
 
     public void Restore(Learning policy, bool learning)
     {
@@ -45,6 +46,9 @@ internal sealed record SavedRoute(string Name, string[]? Members, long Requests,
             state.Request.Lengths.AddRange(Lengths);
         }
         else state = policy.Routes[Name];
+
+        if (StatusCodes != null)
+            foreach (var pair in StatusCodes) state.StatusCodes.Add(pair.Key, pair.Value);
 
         foreach (var (label, saved) in Groups)
         {

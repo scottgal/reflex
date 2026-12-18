@@ -71,6 +71,10 @@ internal sealed class RouteState
     public Dictionary<string, long> Responses { get; } = new();
     public Dictionary<string, GroupState> Groups { get; } = new();
     public int? Rate;
+    public BanRule? Ban;
+    public readonly Dictionary<int, long> StatusCodes = new();
+
+    public void RecordStatus(int status) => StatusCodes[status] = StatusCodes.GetValueOrDefault(status) + 1;
     public int Pressure = 8, Capacity = 10;
 
     public GroupState? Group(string name, bool learn)

@@ -12,9 +12,9 @@ internal sealed partial class Firewall(Learning policy, bool learning, bool enab
     private readonly Dictionary<string, long> newRoutes = new();
     private int notices;
     private readonly Dictionary<(string Route, int Status), string> examples = new();
-    private long deferred, capacity, failures, methods, sizes, formats, extreme;
+    private long banned, untrackedFailures, deferred, capacity, failures, methods, sizes, formats, extreme;
 
-    private long Refusals => hits[1] + hits[2] + hits[3] + deferred + capacity + methods + sizes + formats + extreme;
+    private long Refusals => banned + hits[1] + hits[2] + hits[3] + deferred + capacity + methods + sizes + formats + extreme;
 
     private long completions;
     private (long Requests, long Completions, long Refusals) saved;
@@ -46,8 +46,12 @@ internal sealed partial class Firewall(Learning policy, bool learning, bool enab
         var route = Discovery.Route(request);
         if (!learning && route != null) route = policy.Aliases.GetValueOrDefault(route, route);
         var address = context.Connection.RemoteIpAddress ?? IPAddress.None;
+        var identified = !trusted;
         if (trusted && request.Headers["X-Reflex-Client-IP"] is { Count: 1 } ips && IPAddress.TryParse(ips[0], out var ip))
+        {
             address = ip;
+            identified = true;
+        }
         RouteState? state = null;
         lock (gate)
         {
@@ -72,9 +76,27 @@ internal sealed partial class Firewall(Learning policy, bool learning, bool enab
             }
         }
 
+        string? failureKey = null;
+        var retry = 0;
+        if (identified && state?.Ban != null && hit == RateLimitHit.None)
+        {
+            failureKey = policy.Failures.Key(route!, address);
+            lock (gate)
+            {
+                retry = policy.Failures.RetryAfter(failureKey, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+                if (retry > 0) banned++;
+            }
+            if (retry > 0 && enabled)
+            {
+                context.Response.StatusCode = 429;
+                context.Response.Headers.RetryAfter = retry.ToString();
+                return;
+            }
+        }
+
         var format = RequestProfile.Format(request);
         var declaredBytes = request.ContentLength;
-        var rejection = learning || hit != RateLimitHit.None ? 0 : policy.CheckRequest(route, state, request, format);
+        var rejection = learning || retry > 0 || hit != RateLimitHit.None ? 0 : policy.CheckRequest(route, state, request, format);
         if (rejection != 0)
         {
             lock (gate)
@@ -115,7 +137,7 @@ internal sealed partial class Firewall(Learning policy, bool learning, bool enab
                 if (above) state.Above++;
                 var defer = above && state.Busy >= state.Pressure;
                 var farAbove = state.Request.Block && group?.Limit is int limit && active + 1L > 4L * limit;
-                if (hit == RateLimitHit.None && rejection == 0 && farAbove)
+                if (hit == RateLimitHit.None && retry == 0 && rejection == 0 && farAbove)
                 {
                     extreme++;
                     if (examples.Count < 10 && !examples.ContainsKey((route!, 429)))
@@ -127,7 +149,7 @@ internal sealed partial class Firewall(Learning policy, bool learning, bool enab
                         return;
                     }
                 }
-                else if (hit == RateLimitHit.None && rejection == 0 && !learning && state.Groups.Count > 0 && (defer || state.Busy >= state.Capacity))
+                else if (hit == RateLimitHit.None && retry == 0 && rejection == 0 && !learning && state.Groups.Count > 0 && (defer || state.Busy >= state.Capacity))
                 {
                     if (defer) deferred++;
                     else capacity++;
@@ -168,6 +190,15 @@ internal sealed partial class Firewall(Learning policy, bool learning, bool enab
                     {
                         state.Request.Record(format, declaredBytes);
                         family?.Request.Record(format, declaredBytes);
+                    }
+                    if (forwarded)
+                    {
+                        var status = context.Response.StatusCode;
+                        state.RecordStatus(status);
+                        family?.RecordStatus(status);
+                        if (failureKey != null && retry == 0 && rejection == 0 && state.Ban is { } rule &&
+                            status == rule.Status && !policy.Failures.Record(failureKey, rule, DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
+                            untrackedFailures++;
                     }
                     completions++;
                     state.End(entry, kind, success, learning);

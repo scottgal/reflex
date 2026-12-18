@@ -144,8 +144,25 @@ Apple Silicon, .NET 10.0.16, Release NativeAOT. Sizes are for the executable alo
 | Live burst estimates and change reporting | 10,145,008 |
 | Completed bursts and policy pinning | 10,194,784 |
 | Request variance checks and durable SQLite state | 11,273,808 |
+| Exact status counts and per-operation temporary blocks | 11,356,896 |
 
 For a diagnostics build, add `-p:EventSourceSupport=true -p:MetricsSupport=true` to the publish command. For a size breakdown add `-p:IlcGenerateMapFile=true` and inspect `reflex-proxy.map.xml` under `obj/Release`. Symbols that name YARP account for about 146 KB in the final map. Shared framework code and inlined code cannot be attributed by that count.
+
+## Temporary blocks
+
+Look at `statusCodes` on a learned operation. These counts come from completed upstream responses. In preview and enforcement the shutdown report shows cumulative origin counts for the displayed routes alongside this run’s request counts. The proxy keeps these totals in SQLite separately for each mode and policy.
+
+Suppose you know that your login endpoint returns 401 on a failed sign-in. Add this field to that operation in `reflex.proposed.json` before preview and approval.
+
+```json
+"ban": { "status": 401, "after": 5, "seconds": 300 }
+```
+
+The first 401 starts a 60-second window for that IP and operation. The fifth 401 in the window still reaches the client. For the next five minutes, enforcement returns 429 with the remaining seconds in `Retry-After` before forwarding any further requests on that operation. Other routes remain available. For a grouped operation the block covers all its reviewed members. Preview forwards requests and counts what it would block.
+
+Choose one 4xx code, at least two occurrences and 1–3600 seconds. Successful responses do not erase earlier failures within the minute. Forwarding failures, 5xx responses and Reflex’s own refusals never trigger the rule. The proxy can track up to 4,096 IP and operation pairs. At capacity, new pairs go untracked until slots expire and are reclaimed at checkpoint. The shutdown report counts missed failures.
+
+Check the meaning of the status in your application. A [401 can be a normal authentication challenge](https://www.rfc-editor.org/rfc/rfc9110.html#name-401-unauthorized). Shared addresses include everyone behind the same proxy or NAT. With trusted ingress enabled a missing or invalid client IP skips this rule. Keep [account-level protections](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html#login-throttling) in the application.
 
 ## What survives a restart
 
@@ -159,7 +176,7 @@ Keep the working directory across deployments. If you mount the JSON files read-
 
 A checkpoint belongs to one origin, grouping and mode. Preview and enforcement each keep their own estimates for each exact policy digest. Changing the file starts a separate estimate. Returning to the original bytes resumes its history. Learning retains the first 100 peaks per group and keeps updating the recent estimate. Use `learn --fresh` for an independent calibration. This leaves existing JSON files in place until there's enough evidence to propose a replacement. Approval always remains explicit.
 
-Reflex saves changes every 30 seconds and after draining on shutdown. A forced stop loses observations since the last successful checkpoint. Write failures produce a warning and retry. Startup fails if the store cannot be opened. Open requests, per-second budgets and the console summary start afresh. On a first upgrade from a JSON-only version, existing policies still work. Prior in-memory samples cannot be recovered.
+Reflex saves changes every 30 seconds and after draining on shutdown. A forced stop loses observations since the last successful checkpoint. Write failures produce a warning and retry. Startup fails if the store cannot be opened. Pending failure counts and blocks resume with their original expiry times. Open requests and per-second budgets start afresh. On a first upgrade from a JSON-only version, existing policies still work. Prior in-memory samples cannot be recovered.
 
 The `history` table keeps seven days of hourly summaries, pruned on writes. Each row includes request and refusal counts for the interval and the last available per-group estimates in `trends`. Preview counts hypothetical refusals. Hours use the checkpoint time. To check a change over several runs, open the database with SQLite and run
 

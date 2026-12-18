@@ -13,6 +13,7 @@ internal sealed class Learning(string origin, string grouping)
     private readonly HashSet<string> _protectedPaths = new();
     public RateLimits Limits = new();
     public long Skipped;
+    public readonly FailureTracker Failures = new();
     public string PolicyDigest { get; private set; } = "";
 
     // Called under the same lock as the individual route's admission.
@@ -85,6 +86,9 @@ internal sealed class Learning(string origin, string grouping)
                 json.WriteStartObject("responses");
                 foreach (var (kind, count) in state.Responses) json.WriteNumber(kind, count);
                 json.WriteEndObject();
+                json.WriteStartObject("statusCodes");
+                foreach (var (status, count) in state.StatusCodes) json.WriteNumber(status.ToString(), count);
+                json.WriteEndObject();
                 json.WriteStartObject("groups");
                 foreach (var (group, observations) in state.Groups)
                 {
@@ -150,7 +154,7 @@ internal sealed class Learning(string origin, string grouping)
         foreach (var route in routes.EnumerateObject())
         {
             if (Routes.Count >= Discovery.MaxRoutes) throw new FormatException("Too many routes.");
-            CheckNames(route.Value, "request", "members", "requests", "unlinked", "outsideSample", "responses", "groups", "rate", "pressure", "capacity");
+            CheckNames(route.Value, "request", "members", "requests", "unlinked", "outsideSample", "responses", "statusCodes", "groups", "rate", "pressure", "capacity", "ban");
             var state = new RouteState();
             if (route.Value.TryGetProperty("request", out var profile)) state.Request.Read(profile);
             foreach (var response in route.Value.GetProperty("responses").EnumerateObject())
@@ -158,6 +162,18 @@ internal sealed class Learning(string origin, string grouping)
                 if (response.Name is not ("page" or "resource" or "json" or "other" or "error" or "forwardingError")
                     || response.Value.GetInt64() <= 0) throw new FormatException("Invalid response inventory.");
                 state.KnownKinds.Add(response.Name);
+            }
+            if (route.Value.TryGetProperty("statusCodes", out var codes))
+                foreach (var code in codes.EnumerateObject())
+                    if (!int.TryParse(code.Name, out var status) || status is < 100 or > 999 || code.Value.GetInt64() <= 0)
+                        throw new FormatException("Invalid response status inventory.");
+            if (route.Value.TryGetProperty("ban", out var ban))
+            {
+                CheckNames(ban, "status", "after", "seconds");
+                var rule = new BanRule(Positive(ban, "status"), Positive(ban, "after"), Positive(ban, "seconds"));
+                if (rule.Status is < 400 or > 499 || rule.After < 2 || rule.Seconds > 3600)
+                    throw new FormatException("Use a 4xx origin status, at least two failures and at most 3600 seconds.");
+                state.Ban = rule;
             }
             if (Aliases.ContainsKey(route.Name)) throw new FormatException("Overlapping routes.");
             Routes.Add(route.Name, state);
@@ -265,7 +281,7 @@ internal sealed class Learning(string origin, string grouping)
                 Console.WriteLine($"Removed route: {old.Name}");
                 continue;
             }
-            foreach (var field in new[] { "rate", "pressure", "capacity" })
+            foreach (var field in new[] { "rate", "pressure", "capacity", "ban" })
                 Change($"{old.Name} {field}", Value(old.Value, field), Value(current, field));
             if (old.Value.TryGetProperty("request", out var prior) && current.TryGetProperty("request", out var later))
             {

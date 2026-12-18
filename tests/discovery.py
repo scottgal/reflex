@@ -34,7 +34,9 @@ class Site(BaseHTTPRequestHandler):
             release.wait(10)
         if self.path.endswith(('?pair', '?failed-pair')):
             overlap.wait(timeout=3)
-        self.send_response(404 if self.path == '/missing' or self.path.endswith(('?failed', '?failed-pair')) else 200)
+        special = {'?auth': 401, '?server': 500, '?denied': 403}
+        forced = next((code for suffix, code in special.items() if self.path.endswith(suffix)), None)
+        self.send_response(forced or (404 if self.path == '/missing' or self.path.endswith(('?failed', '?failed-pair')) else 200))
         content = 'text/html; charset=utf-8'
         if self.path.startswith('/assets/'):
             content = 'application/javascript'
@@ -116,6 +118,7 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Site) as site, tempfile.TemporaryDire
         for n in range(20):
             assert request('/missing') == 404
     early = json.loads((root / 'reflex.inventory.json').read_text())['routes']
+    assert early['GET /missing']['statusCodes'] == {'404': 20}
     assert early['GET /missing']['responses'] == {'error': 20}
     assert early['GET /missing']['groups']['all']['samples'] == 0
     mixed = early['GET /mixed-burst']
@@ -283,5 +286,33 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Site) as site, tempfile.TemporaryDire
         assert request('/posts/a-story-1') == 503
         assert request('/posts/new-story') == request('/posts/index') == 200
         assert request('/posts/a-story-1', 'POST') == 403
+    # Representative protected operation. Only the selected upstream outcome counts.
+    target = routes['GET /posts/index']
+    target['ban'] = dict(status=500, after=2, seconds=4)
+    proposal.write_text(json.dumps(data))
+    assert '4xx' in command('approve', expected=2)
+    target['ban']['status'] = 401
+    proposal.write_text(json.dumps(data))
+    command('approve', hashlib.sha256(proposal.read_bytes()).hexdigest())
+    with running('observe') as preview:
+        assert request('/posts/index?auth') == request('/posts/index?auth') == 401
+        assert request('/posts/index') == 200
+    assert 'Temporary bans: 1 would block' in preview[0]
+    with running('enable'):
+        for _ in range(2):
+            assert request('/posts/index?server') == 500
+            assert request('/posts/index?denied') == 403
+        assert request('/posts/index?auth') == 401
+    with running('enable'):
+        assert request('/posts/index?auth') == 401
+        before = len(received)
+        assert request('/posts/index') == 429 and len(received) == before
+        assert request('/posts/new-story') == 200
+    with running('enable') as active:
+        assert request('/posts/index') == 429
+        time.sleep(4.1)
+        assert request('/posts/index') == 200
+    assert 'Temporary bans: 1 blocked' in active[0]
+    assert 'Origin totals: 200=1, 401=2, 403=2, 500=2.' in active[0]
     site.shutdown()
 print('Passed independent discovery, policy isolation, forwarding and startup checks.')
