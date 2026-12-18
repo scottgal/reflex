@@ -56,9 +56,11 @@ class Site(BaseHTTPRequestHandler):
         pass
 
 
-def request(path, method='GET', host=None, body=None, media=None):
+def request(path, method='GET', host=None, body=None, media=None, client=None, retry=None):
     conn = HTTPConnection('127.0.0.1', 8090, timeout=4)
     headers = {'X-Forwarded-For': '192.0.2.1', 'X-Reflex-Visit': 'private', 'Forwarded': 'for=example'}
+    if client is not None:
+        headers.update({'X-Reflex-Client-IP': client, 'X-Reflex-Workflow': 'sign-in'})
     if host:
         headers['Host'] = host
     if media:
@@ -67,6 +69,8 @@ def request(path, method='GET', host=None, body=None, media=None):
     response = conn.getresponse()
     response.read()
     conn.close()
+    if retry is not None:
+        assert 1 <= int(response.getheader('Retry-After')) <= retry
     return response.status
 
 
@@ -314,5 +318,45 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Site) as site, tempfile.TemporaryDire
         assert request('/posts/index') == 200
     assert 'Temporary bans: 1 blocked' in active[0]
     assert 'Origin totals: 200=1, 401=2, 403=2, 500=2.' in active[0]
+    # The same reviewed route behind an ingress, with two independent clients.
+    env['REFLEX_TRUST_INGRESS'] = '1'
+    data['grouping'] = 'ingress'
+    login = routes['GET /popular/item-0']
+    login['groups']['sign-in'] = login['groups'].pop('all')
+    login.update(pressure=1, capacity=2, ban=dict(status=401, after=2, seconds=60))
+    data['routes'] = {'GET /login': login}
+    proposal.write_text(json.dumps(data))
+    command('approve', hashlib.sha256(proposal.read_bytes()).hexdigest())
+    a, b = '192.0.2.10', '192.0.2.11'
+    with running('observe') as dry:
+        release.clear()
+        with ThreadPoolExecutor(1) as pool:
+            held = pool.submit(request, '/login?hold', client=a)
+            try:
+                assert arrived.acquire(timeout=3)
+                # Forwarded in preview, but enforcement would have deferred this request.
+                assert request('/login?auth', client=a) == 401
+            finally:
+                release.set()
+            assert held.result() == 200
+        assert request('/login?auth', client=a) == 401
+        assert request('/login', client=a) == 200
+    assert 'Temporary bans: 0 would block' in dry[0]
+    assert 'Preview concurrency limits: 429: 1' in dry[0]
+    assert 'Origin totals: 200=2, 401=2.' in dry[0]
+    with running('enable'):
+        for client in (a, b, a):
+            assert request('/login?auth', client=client) == 401
+        assert request('/login', client=b) == 200
+        assert request('/login', client=a, retry=60) == 429
+    with running('enable') as clients:
+        before = len(received)
+        assert request('/login', client='::ffff:' + a, retry=60) == 429
+        assert len(received) == before
+        assert request('/login', client=b) == 200
+        assert request('/login?auth', client=b) == 401
+        assert request('/login', client=b, retry=60) == 429
+    assert 'Temporary bans: 2 blocked' in clients[0]
+    assert a not in clients[0] and b not in clients[0]
     site.shutdown()
 print('Passed independent discovery, policy isolation, forwarding and startup checks.')

@@ -158,7 +158,7 @@ Suppose you know that your login endpoint returns 401 on a failed sign-in. Add t
 "ban": { "status": 401, "after": 5, "seconds": 300 }
 ```
 
-The first 401 starts a 60-second window for that IP and operation. The fifth 401 in the window still reaches the client. For the next five minutes, enforcement returns 429 with the remaining seconds in `Retry-After` before forwarding any further requests on that operation. Other routes remain available. For a grouped operation the block covers all its reviewed members. Preview forwards requests and counts what it would block.
+The first 401 starts a 60-second window for that IP and operation. The fifth 401 in the window still reaches the client. For the next five minutes, enforcement returns 429 with the remaining seconds in `Retry-After` before forwarding any further requests on that operation. Other routes remain available. For a grouped operation the block covers all its reviewed members. Preview forwards requests and counts what it would block. A request that would have been refused still contributes to the observed status counts. Its response cannot trigger a simulated ban.
 
 Choose one 4xx code, at least two occurrences and 1–3600 seconds. Successful responses do not erase earlier failures within the minute. Forwarding failures, 5xx responses and Reflex’s own refusals never trigger the rule. The proxy can track up to 4,096 IP and operation pairs. At capacity, new pairs go untracked until slots expire and are reclaimed at checkpoint. The shutdown report counts missed failures.
 

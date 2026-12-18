@@ -119,6 +119,9 @@ internal sealed partial class Firewall(Learning policy, bool learning, bool enab
             }
         }
 
+        // Preview forwards everything. Only outcomes reachable under enforcement
+        // can contribute to a simulated ban.
+        var admitted = hit == RateLimitHit.None && retry == 0 && rejection == 0;
         Observation entry = default, sibling = default;
         RouteState? family = null;
         var forwarded = false;
@@ -137,11 +140,12 @@ internal sealed partial class Firewall(Learning policy, bool learning, bool enab
                 if (above) state.Above++;
                 var defer = above && state.Busy >= state.Pressure;
                 var farAbove = state.Request.Block && group?.Limit is int limit && active + 1L > 4L * limit;
-                if (hit == RateLimitHit.None && retry == 0 && rejection == 0 && farAbove)
+                if (admitted && farAbove)
                 {
                     extreme++;
                     if (examples.Count < 10 && !examples.ContainsKey((route!, 429)))
                         examples[(route!, 429)] = $"concurrent {active + 1}, limit {4L * group!.Limit} for {label}";
+                    admitted = false;
                     state.Refused++;
                     if (enabled)
                     {
@@ -149,10 +153,11 @@ internal sealed partial class Firewall(Learning policy, bool learning, bool enab
                         return;
                     }
                 }
-                else if (hit == RateLimitHit.None && retry == 0 && rejection == 0 && !learning && state.Groups.Count > 0 && (defer || state.Busy >= state.Capacity))
+                else if (admitted && !learning && state.Groups.Count > 0 && (defer || state.Busy >= state.Capacity))
                 {
                     if (defer) deferred++;
                     else capacity++;
+                    admitted = false;
                     state.Refused++;
                     if (enabled)
                     {
@@ -196,7 +201,7 @@ internal sealed partial class Firewall(Learning policy, bool learning, bool enab
                         var status = context.Response.StatusCode;
                         state.RecordStatus(status);
                         family?.RecordStatus(status);
-                        if (failureKey != null && retry == 0 && rejection == 0 && state.Ban is { } rule &&
+                        if (admitted && failureKey != null && state.Ban is { } rule &&
                             status == rule.Status && !policy.Failures.Record(failureKey, rule, DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
                             untrackedFailures++;
                     }
