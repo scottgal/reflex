@@ -65,6 +65,7 @@ internal sealed class RouteState
 {
     public HashSet<string>? Members;
     public HashSet<string> KnownKinds { get; } = new();
+    public readonly RequestProfile Request = new();
     public int Busy;
     public long Requests, Assessed, Above, Refused, Unlinked, OutsideSample;
     public Dictionary<string, long> Responses { get; } = new();

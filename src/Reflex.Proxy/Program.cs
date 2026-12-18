@@ -5,7 +5,7 @@ using Yarp.ReverseProxy.Forwarder;
 if (args is ["--help"] or ["-h"] or ["help"])
 {
     Console.WriteLine("""
-        Reflex | Discover your app's routes and preview traffic limits.
+        Reflex | Behavioural WAF. Discover your routes and preview firewall decisions.
         Run reflex-proxy to learn, or preview an existing policy. Stop with Ctrl+C.
 
         learn     Discover routes and collect concurrency samples.
@@ -102,7 +102,8 @@ var config = new ForwarderRequestConfig { ActivityTimeout = TimeSpan.FromSeconds
 var gate = new Lock();
 var newRoutes = new Dictionary<string, long>();
 var notices = 0;
-long deferred = 0, capacity = 0, failures = 0;
+var examples = new Dictionary<(string Route, int Status), string>();
+long deferred = 0, capacity = 0, failures = 0, methods = 0, sizes = 0, formats = 0, extreme = 0;
 app.Run(async context =>
 {
     var request = context.Request;
@@ -141,6 +142,31 @@ app.Run(async context =>
         }
     }
 
+    var format = RequestProfile.Format(request);
+    var declaredBytes = request.ContentLength;
+    var rejection = learning || hit != RateLimitHit.None ? 0 : policy.CheckRequest(route, state, request, format);
+    if (rejection != 0)
+    {
+        lock (gate)
+        {
+            if (examples.Count < 10 && !examples.ContainsKey((route!, rejection)))
+                examples[(route!, rejection)] = rejection switch
+                {
+                    403 => "method outside the reviewed operations",
+                    413 => $"declared {declaredBytes} bytes, limit {state!.Request.MaxDeclaredBytes}",
+                    _ => $"format {format}, expected {string.Join(", ", state!.Request.Formats)}"
+                };
+        }
+        if (rejection == 403) Interlocked.Increment(ref methods);
+        else if (rejection == 413) Interlocked.Increment(ref sizes);
+        else Interlocked.Increment(ref formats);
+        if (enabled)
+        {
+            context.Response.StatusCode = rejection;
+            return;
+        }
+    }
+
     Observation entry = default, sibling = default;
     RouteState? family = null;
     var forwarded = false;
@@ -158,7 +184,20 @@ app.Run(async context =>
             if (group?.Limit != null) state.Assessed++;
             if (above) state.Above++;
             var defer = above && state.Busy >= state.Pressure;
-            if (hit == RateLimitHit.None && !learning && state.Groups.Count > 0 && (defer || state.Busy >= state.Capacity))
+            var farAbove = state.Request.Block && group?.Limit is int limit && active + 1L > 4L * limit;
+            if (hit == RateLimitHit.None && rejection == 0 && farAbove)
+            {
+                extreme++;
+                if (examples.Count < 10 && !examples.ContainsKey((route!, 429)))
+                    examples[(route!, 429)] = $"concurrent {active + 1}, limit {4L * group!.Limit} for {label}";
+                state.Refused++;
+                if (enabled)
+                {
+                    Refuse(context, true);
+                    return;
+                }
+            }
+            else if (hit == RateLimitHit.None && rejection == 0 && !learning && state.Groups.Count > 0 && (defer || state.Busy >= state.Capacity))
             {
                 if (defer) deferred++;
                 else capacity++;
@@ -195,6 +234,11 @@ app.Run(async context =>
             lock (gate)
             {
                 var success = forwarded && context.Response.StatusCode is >= 200 and < 300;
+                if (learning && success)
+                {
+                    state.Request.Record(format, declaredBytes);
+                    family?.Request.Record(format, declaredBytes);
+                }
                 state.End(entry, kind, success, learning);
                 family?.End(sibling, kind, success, learning);
                 if (notices < 10 && entry.Group is { DriftReported: false, Limit: int limit, Recent: { } live } observed &&
@@ -211,10 +255,14 @@ app.Run(async context =>
 });
 await app.RunAsync();
 var sample = rates.Snapshot();
-var refused = hits[1] + hits[2] + hits[3] + deferred + capacity;
+var refused = hits[1] + hits[2] + hits[3] + deferred + capacity + methods + sizes + formats + extreme;
 Console.WriteLine($"{(enabled ? "Refused" : "Would refuse")} {refused} of {sample.Requests} requests{(learning ? " (rates only during learning)" : "")}.");
 Console.WriteLine($"Peak arrivals in one second: IP {(sample.IpSampleLimited ? "at least " : "")}{sample.PeakIp}/{limits.PerIp}, busiest endpoint {sample.PeakEndpoint}, global {sample.PeakGlobal}/{limits.Global}.");
 Console.WriteLine($"{(enabled ? "Actual" : "Preview")} rate limits: {hits[1]} IP (429), {hits[2]} endpoint (503), {hits[3]} global (503). Forwarding errors: {failures}.");
+if (!learning)
+    Console.WriteLine($"{(enabled ? "Blocked" : "Would block")} for variance: {methods} method (403), {sizes} size (413), {formats} format (415), {extreme} over 4x peak (429).");
+foreach (var ((route, status), reason) in examples)
+    Console.WriteLine($"{status} {route}: {reason}.");
 // Summarise after drain. These observations never participate in admission.
 var reports = 0;
 foreach (var (name, state) in policy.Routes)

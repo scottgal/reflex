@@ -10,6 +10,7 @@ internal sealed class Learning(string origin, string grouping)
     public readonly Dictionary<string, RouteState> Routes = new();
     private readonly Dictionary<string, RouteState> _candidates = new();
     public readonly Dictionary<string, string> Aliases = new();
+    private readonly HashSet<string> _protectedPaths = new();
     public RateLimits Limits = new();
     public long Skipped;
 
@@ -76,6 +77,7 @@ internal sealed class Learning(string origin, string grouping)
                     foreach (var member in state.Members.Order(StringComparer.Ordinal)) json.WriteStringValue(member);
                     json.WriteEndArray();
                 }
+                state.Request.Write(json, state.Groups.Values.Any(g => g.Peaks.Count >= EndpointBaseline.Minimum));
                 json.WriteNumber("requests", state.Requests);
                 json.WriteNumber("unlinked", state.Unlinked);
                 json.WriteNumber("outsideSample", state.OutsideSample);
@@ -147,8 +149,9 @@ internal sealed class Learning(string origin, string grouping)
         foreach (var route in routes.EnumerateObject())
         {
             if (Routes.Count >= Discovery.MaxRoutes) throw new FormatException("Too many routes.");
-            CheckNames(route.Value, "members", "requests", "unlinked", "outsideSample", "responses", "groups", "rate", "pressure", "capacity");
+            CheckNames(route.Value, "request", "members", "requests", "unlinked", "outsideSample", "responses", "groups", "rate", "pressure", "capacity");
             var state = new RouteState();
+            if (route.Value.TryGetProperty("request", out var profile)) state.Request.Read(profile);
             foreach (var response in route.Value.GetProperty("responses").EnumerateObject())
             {
                 if (response.Name is not ("page" or "resource" or "json" or "other" or "error" or "forwardingError")
@@ -192,6 +195,13 @@ internal sealed class Learning(string origin, string grouping)
                 state.Groups.Add(group.Name, new GroupState { Limit = Positive(value, "usualPeak") });
                 ready++;
             }
+            if (state.Request.Block)
+            {
+                if (state.Groups.Count == 0) throw new FormatException("Request blocking requires a reviewed group.");
+                if (route.Value.TryGetProperty("members", out var keys))
+                    foreach (var item in keys.EnumerateArray()) _protectedPaths.Add(PathOf(item.GetString()!));
+                else _protectedPaths.Add(PathOf(route.Name));
+            }
         }
         if (ready == 0) throw new FormatException("No reviewed baselines.");
         Console.WriteLine($"{Routes.Count} routes, {ready} active baselines.");
@@ -211,6 +221,22 @@ internal sealed class Learning(string origin, string grouping)
             Save(Approved + ".previous", previous);
         }
         Save(Approved, bytes);
+    }
+
+    private static string PathOf(string route) => route[(route.IndexOf(' ') + 1)..];
+
+    public int CheckRequest(string? route, RouteState? state, HttpRequest request, string format)
+    {
+        if (route == null) return 0;
+        // Check exact observed operations before treating a new method as a path-level change.
+        if (state == null || state.Request.Successes == 0)
+        {
+            if (HttpMethods.IsOptions(request.Method) || HttpMethods.IsHead(request.Method)) return 0;
+            return _protectedPaths.Contains(PathOf(route)) ? 403 : 0;
+        }
+        if (!state.Request.Block) return 0;
+        if (request.ContentLength > state.Request.MaxDeclaredBytes) return 413;
+        return state.Request.Formats.Contains(format) ? 0 : 415;
     }
 
     private static void Compare(JsonElement previous, JsonElement proposal)
@@ -240,6 +266,13 @@ internal sealed class Learning(string origin, string grouping)
             }
             foreach (var field in new[] { "rate", "pressure", "capacity" })
                 Change($"{old.Name} {field}", Value(old.Value, field), Value(current, field));
+            if (old.Value.TryGetProperty("request", out var prior) && current.TryGetProperty("request", out var later))
+            {
+                foreach (var field in new[] { "blockVariance", "formats", "maxDeclaredBytes" })
+                    Change($"{old.Name} {field}", Value(prior, field), Value(later, field));
+            }
+            else if (Value(old.Value, "request") != Value(current, "request"))
+                Console.WriteLine($"Review {old.Name}: request profile added or removed.");
             if (Value(old.Value, "members") != Value(current, "members"))
                 Console.WriteLine($"Review {old.Name}: membership changed.");
             var groups = current.GetProperty("groups");

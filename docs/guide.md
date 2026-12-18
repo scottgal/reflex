@@ -52,6 +52,17 @@ Reflex proposes a shared history for five or more sibling GET paths with hyphena
 
 Check the proposed `members` list before approval. The shared limit applies only to those observed route keys. A new article keeps its own default rate budget until the next learning run. To reject a grouping, remove the entire family entry from the proposal. Its paths retain default rate checks. Editing individual members would leave a histogram measured on a different set of paths.
 
+### Request variance
+
+For a route with a ready group and at least 20 successful requests Reflex proposes `request.blockVariance: true`. Check the proposal before approval. Older policies without a request profile retain their existing behaviour until you relearn.
+
+- **403** for a method with no successful observations at a protected path. HEAD and OPTIONS are exempt from the new-method check. The path is protected when any operation on it has blocking enabled.
+- **415** for a body format outside that operation’s `formats` list. Labels include `empty`, `json`, `form`, `multipart`, `text`, `xml`, `binary`, `unspecified` and `other`. These describe HTTP declarations. Reflex does not parse or validate body contents.
+- **413** above `maxDeclaredBytes`. After 20 positive Content-Length observations the proposal uses four times p95 of the first 100 such lengths with a 4 KiB floor. Requests without a declared length have no size comparison here. Enforce actual body limits in the app.
+- **429** above four times the approved peak for the client group, even with spare capacity. Smaller deviations can still trigger pressure-based deferral.
+
+These are experimental starting rules. Use `blockVariance: false` to omit a route’s variance checks, including its contribution to path protection. Preview shows counts and up to ten sample explanations. Unknown paths still get rate checks.
+
 ### What the numbers mean
 
 By default each burst of overlapping requests from one IP to one route contributes one peak. Once the last request finishes, the next starts a new sample. A lone request contributes one. A burst contributes only after all its forwarded requests finish with 2xx responses. The first 100 eligible samples per group supply the 95th percentile, `usualPeak`. Twenty samples can come from one client. Success alone can't tell you whether its behaviour was desirable. Use representative traffic and [review the impact](../tests/REVIEW.md).

@@ -187,7 +187,7 @@ def run(enabled, mode=None, directory=None, trusted=True, trial=False):
             assert get(lookup+'2', 'private-1')[0] == 200
             return
         conn = HTTPConnection('127.0.0.1', 8090, timeout=5)
-        conn.request('POST', lookup+'3', body=b'booking', headers={
+        conn.request('POST', '/new-booking', body=b'booking', headers={
             'X-Reflex-Visit': 'A', 'X-Reflex-Workflow': 'customer'})
         response = conn.getresponse()
         assert (response.status, response.getheader('X-Origin'), response.read()) == (201, 'test', b'booking')

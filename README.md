@@ -1,29 +1,27 @@
 # Reflex
 
-**Reflex is a general-purpose behavioural web application firewall (WAF) research experiment.**
+**Reflex is an experimental behavioural web application firewall (WAF).** It learns the HTTP operations your application serves and blocks large departures from an approved baseline, even when the site is idle.
 
-Point the small NativeAOT reverse proxy at an HTTP application and use it. Reflex discovers the pages, resources and API endpoints your application serves. It learns how many requests usually overlap on each route and shows you what it would have delayed.
+Point the NativeAOT proxy at your app and use it. Reflex discovers pages, resources and API endpoints. It records methods, declared body formats and sizes, response types and the number of requests running together. Preview tells you which requests it would block and why. You review the policy before enabling it.
 
-Once you approve a baseline and enable enforcement, Reflex can ask a client to slow down when it’s using an unusually large share of a busy endpoint. It keeps watching for changes without letting live traffic rewrite the rules.
+## What gets blocked?
 
-How much protection can you get from watching ordinary HTTP traffic, without knowing the application in advance or having to decide whether the caller is a bot?
+In the [native test](tests/discovery.py) the site serves a documentation page and accepts small JSON updates. Here’s what happens after approval, one request at a time.
 
-## Why learn the application?
-
-Open a page in a browser. It may immediately fetch a stylesheet, a couple of scripts and a dozen images. Now imagine the same browser requesting a dozen PDFs that the server generates on demand.
-
-A rate counter sees a burst of requests in both cases. I want to know **how many exports this client usually runs at once** and **how busy the export endpoint is right now**.
-
-Suppose the usual peak is two. The client asks for a third export.
-
-| What’s happening on that endpoint? | What the enabled proxy does |
+| Request | Firewall decision |
 |---|---|
-| Three requests are running. There’s room. | Forwards the request and counts it as unusual. |
-| Eight are running. The client already has two. | Returns `429` with a one-second retry hint. |
-| Eight are running. A different client asks for its first export. | Forwards it. |
-| All ten places are taken. A new client asks for its first export. | Returns `503` until capacity returns. |
+| Read the documentation page | Forward |
+| POST to the same read-only path | Block with 403 |
+| Send plain text to the JSON operation | Block with 415 |
+| Declare 4,097 bytes where the reviewed ceiling is 4,096 | Block with 413 |
 
-Eight and ten are example pressure and capacity settings. Reflex learns the usual peak from traffic. You set how much work the endpoint can handle. Separate per-IP, per-endpoint and global rate limits also apply.
+These checks use request metadata. They cannot establish that the contents of a JSON document are safe. Review less common operations before enabling blocking. [How the firewall decides](docs/guide.md#request-variance)
+
+## What about a burst of requests?
+
+Suppose one client usually runs at most two exports at once. A third can go through when there’s room. At eight busy workers the proxy can defer it with 429 while accepting the first request from another client. A ninth simultaneous request from the same client exceeds four times its usual peak and is blocked even without a pressure signal.
+
+The proxy also has independent per-IP, per-endpoint and global rate limits.
 
 ## What it learns
 

@@ -15,6 +15,9 @@ import time
 
 
 overlap = threading.Barrier(2)
+arrived = threading.Semaphore(0)
+release = threading.Event()
+received = []
 
 
 class Site(BaseHTTPRequestHandler):
@@ -23,6 +26,11 @@ class Site(BaseHTTPRequestHandler):
                 h.lower().startswith(('forwarded', 'x-forwarded-', 'x-reflex-', 'x-real-ip')) for h in self.headers):
             self.send_error(400)
             return
+        received.append((self.command, self.path))
+        self.rfile.read(int(self.headers.get('Content-Length', 0)))
+        if self.path.endswith('?hold'):
+            arrived.release()
+            release.wait(10)
         if self.path.endswith(('?pair', '?failed-pair')):
             overlap.wait(timeout=3)
         self.send_response(404 if self.path == '/missing' or self.path.endswith(('?failed', '?failed-pair')) else 200)
@@ -45,12 +53,14 @@ class Site(BaseHTTPRequestHandler):
         pass
 
 
-def request(path, method='GET', host=None):
+def request(path, method='GET', host=None, body=None, media=None):
     conn = HTTPConnection('127.0.0.1', 8090, timeout=4)
     headers = {'X-Forwarded-For': '192.0.2.1', 'X-Reflex-Visit': 'private', 'Forwarded': 'for=example'}
     if host:
         headers['Host'] = host
-    conn.request(method, path, headers=headers)
+    if media:
+        headers['Content-Type'] = media
+    conn.request(method, path, headers=headers, body=body)
     response = conn.getresponse()
     response.read()
     conn.close()
@@ -113,7 +123,7 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Site) as site, tempfile.TemporaryDire
         for n in range(20):
             assert request('/docs/start?draft=secret') == 200
             assert request(f'/data/{n}') == 200
-            assert request(f'/data/{n}', 'POST') == 200
+            assert request(f'/data/{n}', 'POST', body=b'{}', media='application/json') == 200
         assert request('/bundle') == request('/logo') == 200
         assert request('/data/123e4567-e89b-12d3-a456-426614174000') == 200
     raw = proposal.read_text()
@@ -123,6 +133,7 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Site) as site, tempfile.TemporaryDire
     assert routes['GET /docs/start']['responses'] == {'page': 20}
     assert routes['GET /data/{id}']['responses'] == {'json': 21}
     assert routes['POST /data/{id}']['groups']['all']['samples'] == 20
+    assert routes['POST /data/{id}']['request'] == dict(successes=20, formats=['json'], blockVariance=True, maxDeclaredBytes=4096)
     for asset in ['/logo', '/bundle']:
         assert routes['GET ' + asset]['responses'] == {'resource': 1}
         assert routes['GET ' + asset]['groups']['all']['usualPeak'] is None
@@ -141,7 +152,38 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Site) as site, tempfile.TemporaryDire
     with running('enable'):
         assert request('/data/2') == 200
         assert request('/data/3') == 503
-        assert request('/data/3', 'POST') == request('/docs/start') == request('/new') == 200
+        assert request('/data/3', 'POST', body=b'{}', media='application/json; charset=utf-8') == request('/docs/start') == request('/new') == 200
+    for mode in ('observe', 'enable'):
+        with running(mode) as log:
+            cases = [
+                ('/docs/start', 'POST', None, None, 403),
+                ('/data/7', 'POST', b'{}', 'text/plain', 415),
+                ('/data/8', 'POST', b' ' * 4095 + b'{}', 'application/json', 413),
+            ]
+            for path, method, body, media, code in cases:
+                before = len(received)
+                assert request(path, method, body=body, media=media) == (code if mode == 'enable' else 200)
+                assert len(received) == before + int(mode == 'observe')
+            assert request('/data/9', 'POST', body=b' ' * 4094 + b'{}', media='application/json') == 200
+            assert request('/logo', 'POST') == 200  # one observation is insufficient
+            assert request('/new', 'POST') == 200
+            release.clear()
+            with ThreadPoolExecutor(4) as pool:
+                held = [pool.submit(request, '/docs/start?hold') for _ in range(4)]
+                try:
+                    assert all(arrived.acquire(timeout=3) for _ in held)
+                    before = len(received)
+                    assert request('/docs/start') == (429 if mode == 'enable' else 200)
+                    assert len(received) == before + int(mode == 'observe')
+                finally:
+                    release.set()
+                assert all(job.result() == 200 for job in held)
+            assert request('/docs/start') == 200
+        assert '403 POST /docs/start: method outside' in log[0]
+        assert '413 POST /data/{id}: declared 4097 bytes, limit 4096' in log[0]
+        assert '415 POST /data/{id}: format text, expected json' in log[0]
+        assert '429 GET /docs/start: concurrent 5, limit 4' in log[0]
+        assert '1 method (403), 1 size (413), 1 format (415), 1 over 4x peak (429)' in log[0], log
     frozen = (root / 'reflex.json').read_bytes()
     pin = hashlib.sha256(frozen).hexdigest()
     for mode in ('observe', 'enable'):
@@ -225,6 +267,6 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Site) as site, tempfile.TemporaryDire
         assert request('/posts/a-story-0') == 200
         assert request('/posts/a-story-1') == 503
         assert request('/posts/new-story') == request('/posts/index') == 200
-        assert request('/posts/a-story-1', 'POST') == 200
+        assert request('/posts/a-story-1', 'POST') == 403
     site.shutdown()
 print('Passed independent discovery, policy isolation, forwarding and startup checks.')
