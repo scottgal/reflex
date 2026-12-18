@@ -203,6 +203,8 @@ def run(enabled, mode=None, directory=None, trusted=True, trial=False):
                     replay(f'{mode} under pressure', 429 if enabled else 200)
                 assert get(lookup+'3')[0] == (429 if enabled else 200)
                 assert get(lookup+'3/?view=detail')[0] == (429 if enabled else 200)
+                # Same route, same pressure, a new visit can still use a free place.
+                assert get(lookup+'4', 'independent')[0] == 200
                 assert get(lookup+'3/history')[0] == 200
                 assert get(lookup)[0] == 200
                 assert get(lookup+'3', 'B', 'dashboard')[0] == (429 if enabled and not trusted else 200)

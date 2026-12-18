@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -22,9 +23,9 @@ class Site(BaseHTTPRequestHandler):
                 h.lower().startswith(('forwarded', 'x-forwarded-', 'x-reflex-', 'x-real-ip')) for h in self.headers):
             self.send_error(400)
             return
-        if self.path.endswith('?pair'):
+        if self.path.endswith(('?pair', '?failed-pair')):
             overlap.wait(timeout=3)
-        self.send_response(404 if self.path == '/missing' or self.path.endswith('?failed') else 200)
+        self.send_response(404 if self.path == '/missing' or self.path.endswith(('?failed', '?failed-pair')) else 200)
         content = 'text/html; charset=utf-8'
         if self.path.startswith('/assets/'):
             content = 'application/javascript'
@@ -82,6 +83,7 @@ def running(*args):
 def command(*args, expected=0):
     result = subprocess.run([exe, *args], cwd=root, env=env, timeout=5, capture_output=True, text=True)
     assert result.returncode == expected, result.stderr
+    return result.stdout + result.stderr
 
 
 exe = str(Path(sys.argv[1]).resolve())
@@ -94,11 +96,18 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Site) as site, tempfile.TemporaryDire
     with running():
         assert request('/', host='unrelated.invalid') == 400
         assert request('/bundle') == request('/logo') == 200
+        # One clean burst, then two overlapping requests with different outcomes.
+        assert request('/mixed-burst') == 200
+        with ThreadPoolExecutor(2) as pool:
+            assert list(pool.map(request, ['/mixed-burst?pair', '/mixed-burst?failed-pair'])) == [200, 404]
         for n in range(20):
             assert request('/missing') == 404
     early = json.loads((root / 'reflex.inventory.json').read_text())['routes']
     assert early['GET /missing']['responses'] == {'error': 20}
     assert early['GET /missing']['groups']['all']['samples'] == 0
+    mixed = early['GET /mixed-burst']
+    assert mixed['responses'] == {'page': 2, 'error': 1}
+    assert mixed['groups']['all']['peakCounts'] == {'1': 1}, mixed
     assert not proposal.exists()
     with running():
         for n in range(20):
@@ -134,7 +143,10 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Site) as site, tempfile.TemporaryDire
         assert request('/data/3') == 503
         assert request('/data/3', 'POST') == request('/docs/start') == request('/new') == 200
     frozen = (root / 'reflex.json').read_bytes()
+    pin = hashlib.sha256(frozen).hexdigest()
     for mode in ('observe', 'enable'):
+        if mode == 'enable':
+            env['REFLEX_LOCKDOWN'] = pin
         with running(mode) as log:
             for _ in range(20):
                 assert request('/docs/start') == 200
@@ -149,6 +161,21 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Site) as site, tempfile.TemporaryDire
         assert 'GET /docs/start: new response kind json (1)' in log[0]
         assert 'Outside policy: GET /news (1)' in log[0] and 'private' not in log[0]
         assert (root / 'reflex.json').read_bytes() == frozen == proposal.read_bytes()
+    assert 'Lockdown.' in log[0]
+    for mode in ('learn', 'approve', 'observe'):
+        assert 'Lockdown requires' in command(mode, expected=2)
+    approved = root / 'reflex.json'
+    approved.write_bytes(frozen + b' ')
+    assert 'mismatch' in command('enable', expected=2)
+    approved.write_bytes(frozen)
+    del env['REFLEX_LOCKDOWN']
+    changed = json.loads(frozen)
+    changed['routes']['GET /docs/start']['groups']['all']['usualPeak'] = 3
+    proposal.write_text(json.dumps(changed))
+    assert 'peak: 1 -> 3' in command('approve', expected=2)
+    assert 'mismatch' in command('approve', pin, expected=2)
+    assert approved.read_bytes() == frozen
+    proposal.write_bytes(frozen)
     env.update(REFLEX_PEAKS='obsolete', REFLEX_ENABLE='1')
     with running():
         assert request('/data/2') == request('/data/3') == 200
@@ -190,7 +217,10 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Site) as site, tempfile.TemporaryDire
         family['members'].pop()
     family['rate'] = 1
     proposal.write_text(json.dumps(data))
-    command('approve')
+    digest = hashlib.sha256(proposal.read_bytes()).hexdigest()
+    assert digest.upper() in command('approve', expected=2)
+    command('approve', digest)
+    assert (root / 'reflex.json.previous').read_bytes() == frozen
     with running('enable'):
         assert request('/posts/a-story-0') == 200
         assert request('/posts/a-story-1') == 503

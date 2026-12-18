@@ -27,7 +27,7 @@ Point Reflex at one HTTP application and use it through the proxy. It builds an 
 
 In the [discovery test](tests/discovery.py), a client opens 40 different articles in pairs. Each URL sees a single request. Across those URLs the site handles **two requests at once, twenty times**. Reflex measures that overlap as it happens and proposes a shared baseline for the observed pages. You can inspect which paths it grouped together before approving it.
 
-Reflex keeps measuring after approval. If the recent pattern changes, it tells you. Live traffic can’t rewrite the approved limits.
+Reflex keeps measuring after approval. If the recent pattern changes, it tells you. Live traffic can’t rewrite the approved limits. [Lockdown](docs/guide.md#lockdown) lets you pin a deployment to the exact policy you reviewed.
 
 ## Try it locally
 
@@ -43,7 +43,7 @@ The test starts a temporary site, sends traffic through Reflex and checks what i
 
 To try your own local app, start it on port 8080 or set `REFLEX_ORIGIN`. Run `"$proxy"` and browse through **http://127.0.0.1:8090**. Press Ctrl+C to save the inventory. Once a group has 20 samples, Reflex also writes a proposal.
 
-Run the proxy again to **preview** what it would refuse. After reviewing the results, `"$proxy" approve` saves the policy and `"$proxy" enable` turns on enforcement.
+Run the proxy again to **preview** what it would refuse. After reviewing the results, `"$proxy" approve` saves the initial policy. Replacing it requires the reviewed proposal’s digest. Run `"$proxy" enable` to turn on enforcement.
 
 **This is a local experiment.** By default, clients sharing an IP share a history. Route names can contain private information. Use test data and read the [operating limits](SECURITY.md) before connecting an application.
 

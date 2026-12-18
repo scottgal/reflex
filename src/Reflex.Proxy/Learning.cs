@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text.Json;
 using Reflex;
 
@@ -122,13 +123,16 @@ internal sealed class Learning(string origin, string grouping)
         finally { File.Delete(temp); }
     }
 
-    public void Load(string path, bool approve = false)
+    public void Load(string path, bool approve = false, string? expected = null)
     {
         if (!File.Exists(path)) throw new FormatException($"Missing {path}.");
         using var file = File.OpenRead(path);
         if (file.Length > 8_388_608) throw new FormatException("Policy exceeds 8 MiB.");
         var bytes = new byte[(int)file.Length];
         file.ReadExactly(bytes);
+        var digest = Convert.ToHexString(SHA256.HashData(bytes));
+        if (expected != null && !digest.Equals(expected, StringComparison.OrdinalIgnoreCase))
+            throw new FormatException("Policy SHA-256 mismatch. Check the reviewed file.");
         using var data = JsonDocument.Parse(bytes, new JsonDocumentOptions { AllowDuplicateProperties = false, MaxDepth = 12 });
         var root = data.RootElement;
         if (!root.TryGetProperty("routes", out var routes))
@@ -191,13 +195,65 @@ internal sealed class Learning(string origin, string grouping)
         }
         if (ready == 0) throw new FormatException("No reviewed baselines.");
         Console.WriteLine($"{Routes.Count} routes, {ready} active baselines.");
+        Console.WriteLine($"{path} SHA-256 {digest}");
         if (!approve) return;
         if (File.Exists(Approved))
         {
             if (new FileInfo(Approved).Length > 8_388_608) throw new FormatException("Existing policy too large to back up.");
-            Save(Approved + ".previous", File.ReadAllBytes(Approved));
+            var previous = File.ReadAllBytes(Approved);
+            if (!bytes.AsSpan().SequenceEqual(previous))
+            {
+                using var old = JsonDocument.Parse(previous, new JsonDocumentOptions { AllowDuplicateProperties = false, MaxDepth = 12 });
+                Compare(old.RootElement, root);
+                if (expected == null)
+                    throw new FormatException($"Approved policy unchanged. Review the differences, then run reflex-proxy approve {digest}");
+            }
+            Save(Approved + ".previous", previous);
         }
         Save(Approved, bytes);
+    }
+
+    private static void Compare(JsonElement previous, JsonElement proposal)
+    {
+        static string Value(JsonElement item, string field) =>
+            item.ValueKind == JsonValueKind.Object && item.TryGetProperty(field, out var v) ? v.ToString() : "default";
+        static void Change(string label, string before, string after)
+        {
+            if (before != after) Console.WriteLine($"Review {label}: {before} -> {after}");
+        }
+        foreach (var field in new[] { "origin", "grouping" })
+            Change(field, Value(previous, field), Value(proposal, field));
+        foreach (var field in new[] { "perIp", "perEndpoint", "global" })
+            Change(field, Value(previous.GetProperty("requestsPerSecond"), field), Value(proposal.GetProperty("requestsPerSecond"), field));
+        if (!previous.TryGetProperty("routes", out var oldRoutes))
+        {
+            Console.WriteLine("Review full migration from a single-route policy.");
+            return;
+        }
+        var next = proposal.GetProperty("routes");
+        foreach (var old in oldRoutes.EnumerateObject())
+        {
+            if (!next.TryGetProperty(old.Name, out var current))
+            {
+                Console.WriteLine($"Removed route: {old.Name}");
+                continue;
+            }
+            foreach (var field in new[] { "rate", "pressure", "capacity" })
+                Change($"{old.Name} {field}", Value(old.Value, field), Value(current, field));
+            if (Value(old.Value, "members") != Value(current, "members"))
+                Console.WriteLine($"Review {old.Name}: membership changed.");
+            var groups = current.GetProperty("groups");
+            var original = old.Value.GetProperty("groups");
+            foreach (var group in original.EnumerateObject())
+            {
+                var after = groups.TryGetProperty(group.Name, out var item) ? Value(item, "usualPeak") : "removed";
+                Change($"{old.Name} [{group.Name}] peak", Value(group.Value, "usualPeak"), after);
+            }
+            foreach (var group in groups.EnumerateObject())
+                if (!original.TryGetProperty(group.Name, out _)) Console.WriteLine($"New group: {old.Name} [{group.Name}]");
+        }
+        foreach (var route in next.EnumerateObject())
+            if (!oldRoutes.TryGetProperty(route.Name, out _)) Console.WriteLine($"New route: {route.Name}");
     }
 
     private static void CheckNames(JsonElement obj, params string[] names)

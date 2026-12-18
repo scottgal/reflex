@@ -7,6 +7,7 @@ const string Calendar = "GET /calendar";
 const string Appointment = "GET /api/appointments/{id}";
 
 CheckBursts();
+BaselineEvidence.Check();
 CheckRates();
 PayloadShape.Check();
 CheckOperation();

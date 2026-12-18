@@ -10,7 +10,8 @@ if (args is ["--help"] or ["-h"] or ["help"])
 
         learn     Discover routes and collect concurrency samples.
         observe   Preview the proposal or fall back to the approved policy.
-        approve   Save the reviewed proposal as reflex.json and exit.
+        approve   Save the proposal. Replacing a different policy requires its proposed SHA-256.
+        Set REFLEX_LOCKDOWN to the approved SHA-256 to require that exact policy with enable.
         enable    Enforce reflex.json. Restart without arguments to preview.
 
         http://127.0.0.1:8090 forwards to REFLEX_ORIGIN (default http://127.0.0.1:8080).
@@ -18,7 +19,7 @@ if (args is ["--help"] or ["-h"] or ["help"])
         """);
     return 0;
 }
-if (args is not ([] or ["learn"] or ["observe"] or ["approve"] or ["enable"]))
+if (args is not ([] or ["learn"] or ["observe"] or ["approve"] or ["approve", _] or ["enable"]))
 {
     Console.Error.WriteLine("Unknown command. Run reflex-proxy --help.");
     return 2;
@@ -38,12 +39,18 @@ var byIp = !trusted && string.IsNullOrWhiteSpace(cookie);
 var grouping = trusted ? "ingress" : byIp ? "ip" : "cookie:" + cookie;
 var preview = File.Exists(Learning.Proposal) ? Learning.Proposal : Learning.Approved;
 var mode = args.FirstOrDefault() ?? (File.Exists(preview) ? "observe" : "learn");
+var pin = Environment.GetEnvironmentVariable("REFLEX_LOCKDOWN");
+if (pin is not null && (mode != "enable" || pin.Length != 64 || !pin.All(char.IsAsciiHexDigit)))
+{
+    Console.Error.WriteLine("Lockdown requires reflex-proxy enable and REFLEX_LOCKDOWN set to the approved SHA-256.");
+    return 2;
+}
 var policy = new Learning(origin, grouping);
 var learning = mode == "learn";
 var enabled = mode == "enable";
 try
 {
-    if (!learning) policy.Load(enabled ? Learning.Approved : mode == "approve" ? Learning.Proposal : preview, mode == "approve");
+    if (!learning) policy.Load(enabled ? Learning.Approved : mode == "approve" ? Learning.Proposal : preview, mode == "approve", pin ?? args.ElementAtOrDefault(1));
     if (mode == "approve")
     {
         Console.WriteLine("Approved reflex.json. Run reflex-proxy enable to enforce it.");
@@ -54,7 +61,7 @@ catch (Exception ex) when (ex is IOException or FormatException or InvalidOperat
     UnauthorizedAccessException or System.Text.Json.JsonException or KeyNotFoundException or ArgumentException or OverflowException)
 {
     Console.Error.WriteLine($"Cannot start {mode}. {ex.Message}");
-    Console.Error.WriteLine("Check the policy or run reflex-proxy learn.");
+    if (pin is null && mode != "approve") Console.Error.WriteLine("Check the policy or run reflex-proxy learn.");
     return 2;
 }
 
@@ -66,6 +73,7 @@ Console.WriteLine(mode switch
 {
     "learn" => $"Learning. Use your app through port 8090. Stop with Ctrl+C to see the inventory. Need {EndpointBaseline.Minimum} samples per group.",
     "observe" => $"Previewing {preview}. Stop with Ctrl+C for the impact summary.",
+    _ when pin != null => "Lockdown. Enforcing the pinned policy. Drift reports remain active.",
     _ => "Enforcing reflex.json. Stop and restart without arguments to preview."
 });
 Console.WriteLine($"Requests/second: {limits.PerIp} per IP, {limits.PerEndpoint} per endpoint by default, {limits.Global} global.");

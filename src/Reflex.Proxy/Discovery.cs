@@ -88,20 +88,19 @@ internal sealed class RouteState
             return default;
         }
         var active = group.Count(key!);
-        return new(group, key, group.Enter(key!, active, burst), active + 1);
+        group.Enter(key!, active, burst);
+        return new(group, key);
     }
 
     public void End(Observation entry, string kind, bool success, bool learn)
     {
         Busy--;
-        entry.Group?.Leave(entry.Key!, success);
-        if (learn && success && entry.Group != null && !entry.Group.Record(entry.Sample!, entry.Concurrent))
-            OutsideSample++;
+        if (entry.Group != null) OutsideSample += entry.Group.Leave(entry.Key!, success, learn);
         Responses[kind] = Responses.GetValueOrDefault(kind) + 1;
     }
 }
 
-internal readonly record struct Observation(GroupState? Group, string? Key, string? Sample, int Concurrent);
+internal readonly record struct Observation(GroupState? Group, string? Key);
 
 internal sealed class GroupState
 {
@@ -115,22 +114,22 @@ internal sealed class GroupState
     private sealed class Burst(string sample)
     {
         public readonly string Sample = sample;
-        public int Active, Peak;
+        public int Active, Peak, Requests;
         public bool Failed;
     }
 
     public int Count(string key) => _active.TryGetValue(key, out var current) ? current.Active : 0;
 
-    public string Enter(string key, int active, bool burst)
+    public void Enter(string key, int active, bool burst)
     {
         if (!_active.TryGetValue(key, out var current))
             _active[key] = current = new Burst(burst ? (++_runs).ToString() : key);
         current.Active = active + 1;
         current.Peak = Math.Max(current.Peak, current.Active);
-        return current.Sample;
+        current.Requests++;
     }
 
-    public bool Record(string sample, int concurrency)
+    private bool Record(string sample, int concurrency)
     {
         if (Peaks.TryGetValue(sample, out var peak)) Peaks[sample] = Math.Max(peak, concurrency);
         else if (Peaks.Count < EndpointBaseline.Window) Peaks.Add(sample, concurrency);
@@ -138,12 +137,15 @@ internal sealed class GroupState
         return true;
     }
 
-    public void Leave(string key, bool success)
+    public int Leave(string key, bool success, bool learn)
     {
         var current = _active[key];
         current.Failed |= !success;
-        if (--current.Active != 0) return;
+        if (--current.Active != 0) return 0;
         _active.Remove(key);
-        if (!current.Failed) (Recent ??= new BurstBaseline()).Record(current.Peak);
+        // A partial success cannot vouch for the final peak of the burst.
+        if (current.Failed) return 0;
+        (Recent ??= new BurstBaseline()).Record(current.Peak);
+        return learn && !Record(current.Sample, current.Peak) ? current.Requests : 0;
     }
 }
