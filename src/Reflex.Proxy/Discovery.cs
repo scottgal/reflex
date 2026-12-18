@@ -64,6 +64,7 @@ internal static class Discovery
 internal sealed class RouteState
 {
     public HashSet<string>? Members;
+    public HashSet<string> KnownKinds { get; } = new();
     public int Busy;
     public long Requests, Assessed, Above, Refused, Unlinked, OutsideSample;
     public Dictionary<string, long> Responses { get; } = new();
@@ -86,15 +87,15 @@ internal sealed class RouteState
             Unlinked++;
             return default;
         }
-        var active = group.Active.GetValueOrDefault(key!);
+        var active = group.Count(key!);
         return new(group, key, group.Enter(key!, active, burst), active + 1);
     }
 
-    public void End(Observation entry, string kind, bool learn)
+    public void End(Observation entry, string kind, bool success, bool learn)
     {
         Busy--;
-        entry.Group?.Leave(entry.Key!);
-        if (learn && entry.Group != null && !entry.Group.Record(entry.Sample!, entry.Concurrent))
+        entry.Group?.Leave(entry.Key!, success);
+        if (learn && success && entry.Group != null && !entry.Group.Record(entry.Sample!, entry.Concurrent))
             OutsideSample++;
         Responses[kind] = Responses.GetValueOrDefault(kind) + 1;
     }
@@ -106,17 +107,27 @@ internal sealed class GroupState
 {
     public int? Limit;
     public readonly Dictionary<string, int> Peaks = new();
-    public readonly Dictionary<string, int> Active = new();
+    public BurstBaseline? Recent;
+    public bool DriftReported;
+    private readonly Dictionary<string, Burst> _active = new();
     private long _runs;
-    private readonly Dictionary<string, string> _burstIds = new();
 
-    // Only overlapping requests share a sample in IP mode.
+    private sealed class Burst(string sample)
+    {
+        public readonly string Sample = sample;
+        public int Active, Peak;
+        public bool Failed;
+    }
+
+    public int Count(string key) => _active.TryGetValue(key, out var current) ? current.Active : 0;
+
     public string Enter(string key, int active, bool burst)
     {
-        Active[key] = active + 1;
-        if (!burst) return key;
-        if (active == 0) _burstIds[key] = (++_runs).ToString();
-        return _burstIds[key];
+        if (!_active.TryGetValue(key, out var current))
+            _active[key] = current = new Burst(burst ? (++_runs).ToString() : key);
+        current.Active = active + 1;
+        current.Peak = Math.Max(current.Peak, current.Active);
+        return current.Sample;
     }
 
     public bool Record(string sample, int concurrency)
@@ -127,10 +138,12 @@ internal sealed class GroupState
         return true;
     }
 
-    public void Leave(string key)
+    public void Leave(string key, bool success)
     {
-        if (--Active[key] != 0) return;
-        Active.Remove(key);
-        _burstIds.Remove(key);
+        var current = _active[key];
+        current.Failed |= !success;
+        if (--current.Active != 0) return;
+        _active.Remove(key);
+        if (!current.Failed) (Recent ??= new BurstBaseline()).Record(current.Peak);
     }
 }

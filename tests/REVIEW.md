@@ -63,3 +63,9 @@ The [offline shape experiment](Checks/PayloadShape.cs) uses [one explicit policy
 | Invalid JSON, duplicate fields or over budget | `invalid` or `oversize` | Count separately from successfully inspected responses |
 
 The example returns the first finding, prioritising the named review field. To take this live, prefer an app-supplied response class where possible. For each scoped rule, show how many messages were eligible, inspected, skipped and flagged. Retain direction, endpoint template, status, reviewed field path, reason and a short-lived correlation reference. Keep values and unrecognised key names out. A new field can be a release change. A permission violation requires application evidence regardless of frequency.
+
+## 4. Does a change persist?
+
+The standalone site in [discovery.py](discovery.py) first serves documentation pages one at a time. In both preview and enforcement it then serves 21 successful single requests and three pairs. One separate failed request contributes no sample. The recent burst p95 rises to two. The test checks that both policy files stay byte-for-byte unchanged. A JSON response on the same page and a new path appear separately in the shutdown report.
+
+[The deterministic checks](Checks/Program.cs) also exercise an isolated extreme peak, a sustained change after 100 samples and recovery. One change notice can be transient. The estimator sees only forwarded work, so enforcement can hide demand. Compare a preview with the admission counts and application evidence before changing a limit.

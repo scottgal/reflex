@@ -24,11 +24,11 @@ class Site(BaseHTTPRequestHandler):
             return
         if self.path.endswith('?pair'):
             overlap.wait(timeout=3)
-        self.send_response(404 if self.path == '/missing' else 200)
+        self.send_response(404 if self.path == '/missing' or self.path.endswith('?failed') else 200)
         content = 'text/html; charset=utf-8'
         if self.path.startswith('/assets/'):
             content = 'application/javascript'
-        elif self.path.startswith('/data/') or self.path == '/mixed/item-4':
+        elif self.path.startswith('/data/') or self.path == '/mixed/item-4' or self.path.endswith('?json'):
             content = 'application/vnd.example+json'
         elif self.path == '/bundle':
             content = 'text/css'
@@ -58,6 +58,7 @@ def request(path, method='GET', host=None):
 
 @contextmanager
 def running(*args):
+    log = []
     process = subprocess.Popen([exe, *args], cwd=root, env=env, stdout=subprocess.PIPE, text=True)
     try:
         for _ in range(100):
@@ -69,11 +70,12 @@ def running(*args):
                 time.sleep(.05)
         else:
             raise RuntimeError('Proxy did not start')
-        yield
+        yield log
     finally:
         process.terminate()
         output, _ = process.communicate(timeout=5)
         assert process.returncode == 0, output
+        log.append(output)
         print(output)
 
 
@@ -131,6 +133,22 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Site) as site, tempfile.TemporaryDire
         assert request('/data/2') == 200
         assert request('/data/3') == 503
         assert request('/data/3', 'POST') == request('/docs/start') == request('/new') == 200
+    frozen = (root / 'reflex.json').read_bytes()
+    for mode in ('observe', 'enable'):
+        with running(mode) as log:
+            for _ in range(20):
+                assert request('/docs/start') == 200
+            assert request('/docs/start?failed') == 404
+            assert request('/docs/start?json') == 200
+            with ThreadPoolExecutor(2) as pool:
+                for _ in range(3):
+                    assert list(pool.map(request, ['/docs/start?pair'] * 2)) == [200, 200]
+            assert request('/news?draft=private') == 200
+        assert log[0].count('Policy unchanged.') == 1 and log[0].index('Policy unchanged.') < log[0].index('Peak arrivals')
+        assert 'policy peak 1, recent burst p95 2 (24 successful bursts)' in log[0], log
+        assert 'GET /docs/start: new response kind json (1)' in log[0]
+        assert 'Outside policy: GET /news (1)' in log[0] and 'private' not in log[0]
+        assert (root / 'reflex.json').read_bytes() == frozen == proposal.read_bytes()
     env.update(REFLEX_PEAKS='obsolete', REFLEX_ENABLE='1')
     with running():
         assert request('/data/2') == request('/data/3') == 200

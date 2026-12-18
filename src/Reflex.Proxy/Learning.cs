@@ -145,6 +145,12 @@ internal sealed class Learning(string origin, string grouping)
             if (Routes.Count >= Discovery.MaxRoutes) throw new FormatException("Too many routes.");
             CheckNames(route.Value, "members", "requests", "unlinked", "outsideSample", "responses", "groups", "rate", "pressure", "capacity");
             var state = new RouteState();
+            foreach (var response in route.Value.GetProperty("responses").EnumerateObject())
+            {
+                if (response.Name is not ("page" or "resource" or "json" or "other" or "error" or "forwardingError")
+                    || response.Value.GetInt64() <= 0) throw new FormatException("Invalid response inventory.");
+                state.KnownKinds.Add(response.Name);
+            }
             if (Aliases.ContainsKey(route.Name)) throw new FormatException("Overlapping routes.");
             Routes.Add(route.Name, state);
             if (route.Value.TryGetProperty("members", out var members))

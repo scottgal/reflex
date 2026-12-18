@@ -92,6 +92,8 @@ using var client = new HttpMessageInvoker(new SocketsHttpHandler
 });
 var config = new ForwarderRequestConfig { ActivityTimeout = TimeSpan.FromSeconds(60) };
 var gate = new Lock();
+var newRoutes = new Dictionary<string, long>();
+var notices = 0;
 long deferred = 0, capacity = 0, failures = 0;
 app.Run(async context =>
 {
@@ -112,7 +114,12 @@ app.Run(async context =>
     {
         if (route != null && !policy.Routes.TryGetValue(route, out state) && learning && policy.Routes.Count < Discovery.MaxRoutes)
             policy.Routes.Add(route, state = new RouteState());
-        if (state is null) policy.Skipped++;
+        if (state is null)
+        {
+            policy.Skipped++;
+            if (!learning && route != null && (newRoutes.TryGetValue(route, out var n) || newRoutes.Count < 64))
+                newRoutes[route] = n + 1;
+        }
         else state.Requests++;
     }
     var hit = rates.Check(address, route, state?.Rate);
@@ -129,14 +136,16 @@ app.Run(async context =>
     Observation entry = default, sibling = default;
     RouteState? family = null;
     var forwarded = false;
+    var label = "";
     if (state != null)
     {
         var identity = Identify(request, address);
         var key = identity.Key;
+        label = identity.Group;
         lock (gate)
         {
             var group = key == null ? null : state.Group(identity.Group, learning);
-            var active = group?.Active.GetValueOrDefault(key!) ?? 0;
+            var active = group?.Count(key!) ?? 0;
             var above = group?.Limit is int peak && active >= peak;
             if (group?.Limit != null) state.Assessed++;
             if (above) state.Above++;
@@ -173,13 +182,22 @@ app.Run(async context =>
     {
         if (state != null)
         {
+            string? notice = null;
             var kind = forwarded ? Discovery.Kind(context.Response) : "forwardingError";
             lock (gate)
             {
-                var record = learning && forwarded && context.Response.StatusCode is >= 200 and < 300;
-                state.End(entry, kind, record);
-                family?.End(sibling, kind, record);
+                var success = forwarded && context.Response.StatusCode is >= 200 and < 300;
+                state.End(entry, kind, success, learning);
+                family?.End(sibling, kind, success, learning);
+                if (notices < 10 && entry.Group is { DriftReported: false, Limit: int limit, Recent: { } live } observed &&
+                    live.UsualPeak is int recent && (recent != limit || recent == BurstBaseline.Overflow))
+                {
+                    notices++;
+                    observed.DriftReported = true;
+                    notice = $"Review {route} [{label}]: policy peak {limit}, recent burst p95 {recent}{(recent == BurstBaseline.Overflow ? "+" : "")}. Policy unchanged.";
+                }
             }
+            if (notice != null) Console.WriteLine(notice);
         }
     }
 });
@@ -189,6 +207,28 @@ var refused = hits[1] + hits[2] + hits[3] + deferred + capacity;
 Console.WriteLine($"{(enabled ? "Refused" : "Would refuse")} {refused} of {sample.Requests} requests{(learning ? " (rates only during learning)" : "")}.");
 Console.WriteLine($"Peak arrivals in one second: IP {(sample.IpSampleLimited ? "at least " : "")}{sample.PeakIp}/{limits.PerIp}, busiest endpoint {sample.PeakEndpoint}, global {sample.PeakGlobal}/{limits.Global}.");
 Console.WriteLine($"{(enabled ? "Actual" : "Preview")} rate limits: {hits[1]} IP (429), {hits[2]} endpoint (503), {hits[3]} global (503). Forwarding errors: {failures}.");
+// Summarise after drain. These observations never participate in admission.
+var reports = 0;
+foreach (var (name, state) in policy.Routes)
+{
+    foreach (var (label, group) in state.Groups)
+    {
+        if (group.Recent?.UsualPeak is not int recent) continue;
+        var reference = learning ? EndpointBaseline.UsualPeak(group.Peaks.Values.Order().ToArray()) : group.Limit;
+        if (reference == null || reference == recent && recent != BurstBaseline.Overflow) continue;
+        if (++reports <= 10)
+            Console.WriteLine($"Review {name} [{label}]: policy peak {reference}, recent burst p95 {recent}{(recent == BurstBaseline.Overflow ? "+" : "")} ({group.Recent.Samples} successful bursts).");
+    }
+    if (learning) continue;
+    foreach (var (kind, count) in state.Responses)
+    {
+        if (kind is not ("page" or "json" or "resource") || state.KnownKinds.Contains(kind)) continue;
+        if (++reports <= 10) Console.WriteLine($"Review {name}: new response kind {kind} ({count}).");
+    }
+}
+if (reports > 10) Console.WriteLine($"{reports - 10} more changes.");
+foreach (var (name, count) in newRoutes.OrderByDescending(x => x.Value).Take(5))
+    Console.WriteLine($"Outside policy: {name} ({count}).");
 if (learning)
 {
     try { policy.Finish(); }

@@ -6,6 +6,7 @@ using Reflex;
 const string Calendar = "GET /calendar";
 const string Appointment = "GET /api/appointments/{id}";
 
+CheckBursts();
 CheckRates();
 PayloadShape.Check();
 CheckOperation();
@@ -14,6 +15,24 @@ CheckReplay();
 CheckVisitBoundaries();
 await CheckLiveAppAsync();
 Console.WriteLine("Passed payload shape, reflex, replay, visit boundaries, and the live out-of-order booking check.");
+
+void CheckBursts()
+{
+    var baseline = new BurstBaseline();
+    for (var i = 0; i < 19; i++) baseline.Record(1);
+    Check(baseline.UsualPeak == null, "No burst estimate before warmup.");
+    baseline.Record(2);
+    Check(baseline.UsualPeak == 1, "Use nearest rank for warmup.");
+    for (var i = 0; i < 100; i++) baseline.Record(1);
+    baseline.Record(1000);
+    Check(baseline.UsualPeak == 1, "A single large peak must not displace a stable baseline.");
+    for (var i = 0; i < 20; i++) baseline.Record(3);
+    Check(baseline.UsualPeak == 3, "Follow sustained change after the original sample window.");
+    for (var i = 0; i < 120; i++) baseline.Record(1);
+    Check(baseline.UsualPeak == 1, "Return to the original level when busy bursts age out.");
+    for (var i = 0; i < 5; i++) baseline.Record(int.MaxValue);
+    Check(baseline.UsualPeak == BurstBaseline.Overflow, "Represent the upper tail as a lower bound.");
+}
 
 void CheckRates()
 {

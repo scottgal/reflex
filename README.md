@@ -39,7 +39,7 @@ The site sends CSS and SVG without file extensions. Reflex uses response content
 3. **Approve.** Run `"$proxy" approve` to validate the proposal and save it as `reflex.json`. The previous approval is backed up as `reflex.json.previous`.
 4. **Enable.** Run `"$proxy" enable` to enforce the approved file. Restart without arguments to preview again. Only the explicit command enables enforcement.
 
-Use the same origin and grouping throughout. Relearn if switching either or migrating from the original single-route format. Incomplete samples leave previous policies untouched. The proxy never updates an active baseline from live traffic.
+Use the same origin and grouping throughout. Relearn if switching either or migrating from the original single-route format. Incomplete samples leave previous policies untouched. The proxy keeps the approved limits fixed while it measures changes in live traffic.
 
 ### When many URLs serve one purpose
 
@@ -69,6 +69,20 @@ The following are **starter settings**. Adjust them in the proposal, then previe
 | Route `capacity` | 10 in flight | 503 for remaining requests on a route with a ready group |
 
 Rate checks run first in fixed one-second windows. A refusal counts once. New routes still get rate checks. Per-route concurrency checks require a reviewed baseline. An unlinked client can hit the route capacity cap. To override one endpoint, add e.g. `"rate": 40, "pressure": 4, "capacity": 6` inside its existing route object alongside `groups`. To withhold a group's concurrency baseline, leave `usualPeak` null. At least one ready group is required for approval.
+
+### What if normal changes?
+
+Reflex keeps a second estimate in memory while it runs. For example, the test site starts fetching its documentation pages in pairs. In preview and enforcement the proxy prints a notice during the run.
+
+```text
+Review GET /docs/start [all]: policy peak 1, recent burst p95 2. Policy unchanged.
+```
+
+Check whether the change matches a release or a new workflow. If it does, collect a fresh sample and preview it before approval. Each group gets at most one live notice, up to ten per run. Shutdown shows current differences, new response kinds on known routes and up to five routes from the first 64 seen outside the policy.
+
+The [live estimate](src/Reflex/BurstBaseline.cs) counts one peak when overlapping requests from a client to a route finish. All forwarded requests in that burst must complete with 2xx responses. After 20 equally weighted bursts, each new burst gets 2% of the weight and the previous distribution keeps 98%. Reflex reads the 95th percentile from that distribution. This is an exponentially weighted moving average (EWMA) of the fraction in each peak bucket. Peaks of 33 and above share one bucket.
+
+Old evidence loses half its weight after about 34 successful bursts. Idle time has no effect. The estimate starts fresh on restart. With cookie or ingress grouping a visit can contribute several bursts here, even though it contributes only one peak to the proposed policy.
 
 ### Optional grouping
 
@@ -106,6 +120,7 @@ Apple Silicon, .NET 10.0.16, Release NativeAOT. Sizes are for the executable alo
 | Peak arrivals and single refusal total | 10,095,360 |
 | General route discovery and policy checks | 10,095,248 |
 | Concurrent measurement across related paths | 10,111,840 |
+| Live burst estimates and change reporting | 10,145,008 |
 
 For a diagnostics build, add `-p:EventSourceSupport=true -p:MetricsSupport=true` to the publish command. For a size breakdown add `-p:IlcGenerateMapFile=true` and inspect `reflex-proxy.map.xml` under `obj/Release`. Symbols that name YARP account for about 146 KB in the final map. Shared framework code and inlined code cannot be attributed by that count.
 
