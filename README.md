@@ -1,6 +1,10 @@
 # Reflex
 
-**Reflex is a research experiment in building a small behavioural web application firewall (WAF).** It runs as a reverse proxy, learns how clients use each part of your application and can ask a busy client to slow down when an endpoint is running out of capacity.
+**Reflex is a general-purpose behavioural web application firewall (WAF) research experiment.**
+
+Point the small NativeAOT reverse proxy at an HTTP application and use it. Reflex discovers the pages, resources and API endpoints your application serves. It learns how many requests usually overlap on each route and shows you what it would have delayed.
+
+Once you approve a baseline and enable enforcement, Reflex can ask a client to slow down when it’s using an unusually large share of a busy endpoint. It keeps watching for changes without letting live traffic rewrite the rules.
 
 How much protection can you get from watching ordinary HTTP traffic, without knowing the application in advance or having to decide whether the caller is a bot?
 
