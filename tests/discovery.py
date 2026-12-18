@@ -358,5 +358,53 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Site) as site, tempfile.TemporaryDire
         assert request('/login', client=b, retry=60) == 429
     assert 'Temporary bans: 2 blocked' in clients[0]
     assert a not in clients[0] and b not in clients[0]
+    # Learn across distinct filenames and numeric directories, without a ready
+    # concurrency group. A failed request must not teach a new extension.
+    with running('learn', '--fresh'):
+        for n in range(10):
+            assert request(f'/files/{n}/doc{n}.PDF', client=a) == 200
+        assert request('/files/42/example.exe?failed', client=a) == 404
+    with running('learn'):
+        for n in range(10, 20):
+            assert request(f'/files/{n}/doc{n}.pdf', client=b) == 200
+    paths = json.loads(proposal.read_text())
+    directory = paths['directories']['GET /files/{id}/']
+    assert directory == {'block': False, 'extensions': {'.pdf': 20}}
+    with running('observe') as log:
+        assert request('/files/42/new.exe', client=a) == 200
+        assert request('/.git/config', client=b) == 200
+        assert request('/other', client=b) == 200
+    assert 'Review GET /files/{id}/new.exe: unfamiliar extension' in log[0]
+    assert 'Would block for paths: 1 probes, 0 extensions' in log[0]
+    assert 'Temporary bans: 1 would block' in log[0]
+    directory['block'] = True
+    paths['probes']['seconds'] = 4
+    proposal.write_text(json.dumps(paths))
+    command('approve', hashlib.sha256(proposal.read_bytes()).hexdigest())
+    with running('enable'):
+        for path in ('/.github/example', '/.environment', '/wp-login.php', '/ok?x=.env',
+                     '/files/91/image.Pdf', '/other/91/new.exe'):
+            assert request(path, client=a) == 200
+        before = len(received)
+        assert request('/files/91/new.exe', client=a) == 403
+        assert request('/files/91/other.pdf', client=a) == 200
+        assert request('/.env', client=a) == 403
+        assert request('/unrelated', client=a, retry=4) == 429
+        assert len(received) == before + 1
+        assert request('/unrelated', client=b) == 200
+    with running('enable'):
+        assert request('/unrelated', client=a) == 429
+        assert request('/nested/.GIT/config', client=b) == 403
+        time.sleep(4.1)
+        assert request('/unrelated', client=a) == 200
+    paths['probes'].update(wordpress=True, after=2)
+    proposal.write_text(json.dumps(paths))
+    command('approve', hashlib.sha256(proposal.read_bytes()).hexdigest())
+    with running('enable'):
+        assert request('/wp-admin/', client=b) == 403
+        assert request('/ok', client=b) == 200
+        assert request('/.env.local', client=b) == 403
+        assert request('/ok', client=b) == 429
+        assert request('/ok', client=a) == 200
     site.shutdown()
 print('Passed independent discovery, policy isolation, forwarding and startup checks.')

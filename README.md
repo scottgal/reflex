@@ -17,6 +17,12 @@ In the [native test](tests/discovery.py) the site serves a documentation page an
 
 These checks use request metadata. They cannot establish that the contents of a JSON document are safe. Review less common operations before enabling blocking. [How the firewall decides](docs/guide.md#request-variance)
 
+### What about paths Reflex has never seen?
+
+After 20 successful PDF downloads from `/files/{id}/`, Reflex can flag an unexpected `.exe` there even if every filename is new. You can turn on extension blocking for that directory after review.
+
+New proposals also include a [probe rule](docs/guide.md#path-rules) for `.env` and `.git`. Once enabled, a match gets a 403 and subsequent requests from that IP get a 429 across the site for five minutes. WordPress probes are optional. Review shared IPs carefully.
+
 ## What about a burst of requests?
 
 Suppose one client usually runs at most two exports at once. A third can go through when there’s room. At eight busy workers the proxy can defer it with 429 while accepting the first request from another client. A ninth simultaneous request from the same client exceeds four times its usual peak and is blocked even without a pressure signal.
@@ -45,7 +51,7 @@ python3 tests/discovery.py "$proxy"
 
 The test starts a temporary site, sends traffic through Reflex and checks what it learned. It uses loopback port 8090.
 
-To try your own local app, start it on port 8080 or set `REFLEX_ORIGIN`. Run `"$proxy"` and browse through **http://127.0.0.1:8090**. Press Ctrl+C to save the inventory. Once a group has 20 samples, Reflex also writes a proposal.
+To try your own local app, start it on port 8080 or set `REFLEX_ORIGIN`. Run `"$proxy"` and browse through **http://127.0.0.1:8090**. Press Ctrl+C to save the inventory. Once a route group or file directory has 20 samples, Reflex also writes a proposal.
 
 Run the proxy again to **preview** what it would refuse. After reviewing the results, `"$proxy" approve` saves the initial policy. Replacing it requires the reviewed proposal’s digest. Run `"$proxy" enable` to turn on enforcement.
 

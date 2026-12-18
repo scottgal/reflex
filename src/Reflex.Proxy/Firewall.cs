@@ -12,9 +12,10 @@ internal sealed partial class Firewall(Learning policy, bool learning, bool enab
     private readonly Dictionary<string, long> newRoutes = new();
     private int notices;
     private readonly Dictionary<(string Route, int Status), string> examples = new();
+    private long probes, extensionBlocks;
     private long banned, untrackedFailures, deferred, capacity, failures, methods, sizes, formats, extreme;
 
-    private long Refusals => banned + hits[1] + hits[2] + hits[3] + deferred + capacity + methods + sizes + formats + extreme;
+    private long Refusals => probes + extensionBlocks + banned + hits[1] + hits[2] + hits[3] + deferred + capacity + methods + sizes + formats + extreme;
 
     private long completions;
     private (long Requests, long Completions, long Refusals) saved;
@@ -43,7 +44,8 @@ internal sealed partial class Firewall(Learning policy, bool learning, bool enab
             context.Response.StatusCode = 400;
             return;
         }
-        var route = Discovery.Route(request);
+        var normalized = Discovery.Route(request, policy.Paths.KeepExtension);
+        var route = normalized;
         if (!learning && route != null) route = policy.Aliases.GetValueOrDefault(route, route);
         var address = context.Connection.RemoteIpAddress ?? IPAddress.None;
         var identified = !trusted;
@@ -76,27 +78,52 @@ internal sealed partial class Firewall(Learning policy, bool learning, bool enab
             }
         }
 
+        var pathDenied = false;
         string? failureKey = null;
-        var retry = 0;
-        if (identified && state?.Ban != null && hit == RateLimitHit.None)
+        if (!learning && hit == RateLimitHit.None)
         {
-            failureKey = policy.Failures.Key(route!, address);
+            var probe = policy.Paths.IsProbe(request.Path.Value ?? "/");
+            var checkSite = identified && policy.Paths.Probes != null;
+            if (identified && state?.Ban != null) failureKey = policy.Failures.Key(route!, address);
+            var retry = 0;
             lock (gate)
             {
-                retry = policy.Failures.RetryAfter(failureKey, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
-                if (retry > 0) banned++;
+                var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                var siteKey = checkSite && (probe || policy.Failures.HasEntries) ? policy.Failures.Key("", address) : null;
+                if (siteKey != null) retry = policy.Failures.RetryAfter(siteKey, now);
+                if (retry == 0 && probe)
+                {
+                    probes++;
+                    pathDenied = true;
+                    if (siteKey != null && policy.Paths.Probes is { } rule &&
+                        !policy.Failures.Record(siteKey, rule.After, rule.Seconds, now)) untrackedFailures++;
+                }
+                else if (retry == 0 && failureKey != null)
+                    retry = policy.Failures.RetryAfter(failureKey, now);
+                if (retry > 0)
+                {
+                    banned++;
+                    pathDenied = true;
+                }
+                if (!pathDenied && normalized != null && policy.Paths.Unusual(normalized, out var block))
+                {
+                    if (examples.Count < 10)
+                        examples[(normalized, block ? 403 : 0)] = "unfamiliar extension for this directory";
+                    if (block) extensionBlocks++;
+                    pathDenied = block;
+                }
             }
-            if (retry > 0 && enabled)
+            if (pathDenied && enabled)
             {
-                context.Response.StatusCode = 429;
-                context.Response.Headers.RetryAfter = retry.ToString();
+                context.Response.StatusCode = retry > 0 ? 429 : 403;
+                if (retry > 0) context.Response.Headers.RetryAfter = retry.ToString();
                 return;
             }
         }
 
         var format = RequestProfile.Format(request);
         var declaredBytes = request.ContentLength;
-        var rejection = learning || retry > 0 || hit != RateLimitHit.None ? 0 : policy.CheckRequest(route, state, request, format);
+        var rejection = learning || pathDenied || hit != RateLimitHit.None ? 0 : policy.CheckRequest(route, state, request, format);
         if (rejection != 0)
         {
             lock (gate)
@@ -121,7 +148,7 @@ internal sealed partial class Firewall(Learning policy, bool learning, bool enab
 
         // Preview forwards everything. Only outcomes reachable under enforcement
         // can contribute to a simulated ban.
-        var admitted = hit == RateLimitHit.None && retry == 0 && rejection == 0;
+        var admitted = hit == RateLimitHit.None && !pathDenied && rejection == 0;
         Observation entry = default, sibling = default;
         RouteState? family = null;
         var forwarded = false;
@@ -202,7 +229,7 @@ internal sealed partial class Firewall(Learning policy, bool learning, bool enab
                         state.RecordStatus(status);
                         family?.RecordStatus(status);
                         if (admitted && failureKey != null && state.Ban is { } rule &&
-                            status == rule.Status && !policy.Failures.Record(failureKey, rule, DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
+                            status == rule.Status && !policy.Failures.Record(failureKey, rule.After, rule.Seconds, DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
                             untrackedFailures++;
                     }
                     completions++;

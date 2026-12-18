@@ -12,8 +12,10 @@ internal sealed partial class Firewall
         Console.WriteLine($"{(enabled ? "Actual" : "Preview")} rate limits: {hits[1]} IP (429), {hits[2]} endpoint (503), {hits[3]} global (503). Forwarding errors: {failures}.");
         if (!learning)
             Console.WriteLine($"{(enabled ? "Blocked" : "Would block")} for variance: {methods} method (403), {sizes} size (413), {formats} format (415), {extreme} over 4x peak (429).");
+        if (!learning)
+            Console.WriteLine($"{(enabled ? "Blocked" : "Would block")} for paths: {probes} probes, {extensionBlocks} extensions (403).");
         foreach (var ((route, status), reason) in examples)
-            Console.WriteLine($"{status} {route}: {reason}.");
+            Console.WriteLine(status == 0 ? $"Review {route}: {reason}." : $"{status} {route}: {reason}.");
         // Summarise after drain. These observations never participate in admission.
         var reports = 0;
         foreach (var (name, state) in policy.Routes)
@@ -44,7 +46,7 @@ internal sealed partial class Firewall
             var statuses = string.Join(", ", state.StatusCodes.OrderBy(x => x.Key).Select(x => $"{x.Key}={x.Value}"));
             Console.WriteLine($"{name}: {state.Requests} requests, {state.Assessed} assessed, {state.Above} above peak, {state.Refused} concurrency refusals. Origin totals: {statuses}.");
         }
-        if (!enabled && policy.Routes.Values.All(x => x.Assessed == 0))
+        if (!enabled && policy.Paths.Count == 0 && policy.Routes.Values.All(x => x.Assessed == 0))
             Console.WriteLine("No assessed traffic. Check grouping and route coverage before enabling.");
         else if (!enabled && preview == Learning.Proposal)
             Console.WriteLine("If the impact is acceptable, run reflex-proxy approve, then reflex-proxy enable.");

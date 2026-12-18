@@ -32,7 +32,7 @@ The site sends CSS and SVG without file extensions. Reflex uses response content
 
 ### Learn, preview, enable
 
-1. **Learn.** A bare launch starts discovery in an empty directory. Each nonempty learning run writes `reflex.inventory.json` on graceful shutdown. Once one group has 20 samples, it also writes `reflex.proposed.json`. Run `"$proxy" learn` to continue learning even when a proposal exists. Use `"$proxy" learn --fresh` to discard the current learning checkpoint and start a new sample. Save any edits to the previous proposal elsewhere first.
+1. **Learn.** A bare launch starts discovery in an empty directory. Each nonempty learning run writes `reflex.inventory.json` on graceful shutdown. Once a group or file directory has 20 samples, it also writes `reflex.proposed.json`. Run `"$proxy" learn` to continue learning even when a proposal exists. Use `"$proxy" learn --fresh` to discard the current learning checkpoint and start a new sample. Save any edits to the previous proposal elsewhere first.
 2. **Preview.** Run `"$proxy"` again from the same directory. It previews the proposal, falling back to the approved file if no proposal exists. Stop with Ctrl+C. Review the total refusals, busiest routes and how much traffic had a baseline. Preview forwards requests, so actual concurrency may change during enforcement.
 3. **Approve.** Run `"$proxy" approve` to validate the proposal and save it as `reflex.json`. For a changed file, this command first prints a comparison and stops. Check the full diff too. Confirm with `"$proxy" approve <proposed-sha256>` using the digest of the proposal you reviewed. The previous approval is backed up as `reflex.json.previous`.
 4. **Enable.** Run `"$proxy" enable` to enforce the approved file. Restart without arguments to preview again. Only the explicit command enables enforcement.
@@ -77,7 +77,7 @@ The following are **starter settings**. Adjust them in the proposal, then previe
 | Route `pressure` | 8 in flight | 429 if this group has a baseline and the client would exceed its usual peak |
 | Route `capacity` | 10 in flight | 503 for remaining requests on a route with a ready group |
 
-Rate checks run first in fixed one-second windows. A refusal counts once. New routes still get rate checks. Per-route concurrency checks require a reviewed baseline. An unlinked client can hit the route capacity cap. To override one endpoint, add e.g. `"rate": 40, "pressure": 4, "capacity": 6` inside its existing route object alongside `groups`. To withhold a group's concurrency baseline, leave `usualPeak` null. At least one ready group is required for approval.
+Rate checks run first in fixed one-second windows. A refusal counts once. New routes still get rate checks. Per-route concurrency checks require a reviewed baseline. An unlinked client can hit the route capacity cap. To override one endpoint, add e.g. `"rate": 40, "pressure": 4, "capacity": 6` inside its existing route object alongside `groups`. To withhold a group's concurrency baseline, leave `usualPeak` null. Approval requires at least one ready group or directory profile.
 
 ### What if normal changes?
 
@@ -145,8 +145,31 @@ Apple Silicon, .NET 10.0.16, Release NativeAOT. Sizes are for the executable alo
 | Completed bursts and policy pinning | 10,194,784 |
 | Request variance checks and durable SQLite state | 11,273,808 |
 | Exact status counts and per-operation temporary blocks | 11,356,896 |
+| Directory profiles and probe rules | 11,373,472 |
 
 For a diagnostics build, add `-p:EventSourceSupport=true -p:MetricsSupport=true` to the publish command. For a size breakdown add `-p:IlcGenerateMapFile=true` and inspect `reflex-proxy.map.xml` under `obj/Release`. Symbols that name YARP account for about 146 KB in the final map. Shared framework code and inlined code cannot be attributed by that count.
+
+## Path rules
+
+Suppose customers download `/files/12/report.pdf` and `/files/34/bill.pdf`. Both contribute to `GET /files/{id}/`. Each method and normalised parent has its own counts. After 20 successful responses with at least one recognised file extension, a new proposal includes a directory profile. Here is an example of the two top-level settings.
+
+```json
+{
+  "directories": {
+    "GET /files/{id}/": {
+      "block": false,
+      "extensions": { ".pdf": 20 }
+    }
+  },
+  "probes": { "after": 1, "seconds": 300, "wordpress": false }
+}
+```
+
+**Directory profiles** use 2xx counts from the raw inventory before grouping. Suffixes are lowercased. The last dot must follow a filename and precede 1–12 alphanumeric characters including a letter. Other names count as `(none)`. A new filename with a familiar suffix needs no special approval. An unfamiliar suffix produces a review example. Set `block` to true for that directory to return 403 in enforcement. This includes extensionless names if `(none)` was absent. Check folders that mix files and pages. A mismatch alone never bans an IP. Directories without a profile and paths skipped by normalisation have no extension restriction.
+
+**Probe rules** work independently of the inventory. They examine path segments, ignoring case and query strings. The defaults match `.git`, `.env` and `.env.*`, leaving names like `.github` alone. Enable `wordpress` only if your application has no legitimate `wp-` segments. Remove `probes` to disable these rules. Older policies retain their existing behaviour until reviewed and replaced.
+
+Rate checks run first. In enforcement, every matching probe reaching the rule receives 403. Once `after` probes occur within a fixed minute, the IP gets 429 on subsequent requests across the whole site for `seconds` (1–3600). The default triggers on the first match. A missing trusted address still permits path rejection but skips IP tracking. Site blocks and operation failures share the bounded tracker and SQLite checkpoint. At capacity, the probe itself is still blocked. Check the shutdown tally for missed tracking. Learning and preview forward requests, so use a controlled origin.
 
 ## Temporary blocks
 

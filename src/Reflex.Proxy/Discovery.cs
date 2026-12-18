@@ -8,7 +8,7 @@ internal static class Discovery
     public const int MaxGroups = 8;
 
     // Preserve case. The origin may treat /Files and /files differently.
-    public static string? Route(HttpRequest request)
+    public static string? Route(HttpRequest request, bool keepExtension)
     {
         var path = request.Path.Value ?? "/";
         if (request.Method.Length > 16 || path.Length > 512 || path.Contains("//")) return null;
@@ -21,7 +21,7 @@ internal static class Discovery
                 (part.Length is 24 or 32 or 40 or 64 && part.All(char.IsAsciiHexDigit)))
                 parts[i] = "{id}";
             else if (part.Length > 64 || part.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_' or '.')))
-                parts[i] = "~" + Digest(part)[..16];
+                parts[i] = "~" + Digest(part)[..16] + (keepExtension && i == parts.Length - 1 ? PathRules.Extension(part) : "");
         }
         return request.Method + " " + (parts.Length == 1 ? "/" : string.Join('/', parts));
     }

@@ -13,6 +13,7 @@ internal sealed class Learning(string origin, string grouping)
     private readonly HashSet<string> _protectedPaths = new();
     public RateLimits Limits = new();
     public long Skipped;
+    public readonly PathRules Paths = new();
     public readonly FailureTracker Failures = new();
     public string PolicyDigest { get; private set; } = "";
 
@@ -30,6 +31,7 @@ internal sealed class Learning(string origin, string grouping)
     public void Finish()
     {
         if (Routes.Count == 0) return;
+        Paths.Learn(Routes);
         Save(Inventory, Serialize(out _));
         foreach (var (name, state) in Candidates)
         {
@@ -42,12 +44,12 @@ internal sealed class Learning(string origin, string grouping)
             Console.WriteLine($"Proposed {name} for {state.Members.Count} observed paths.");
         }
         var bytes = Serialize(out var ready);
-        Console.WriteLine($"{Routes.Count} routes, {ready} ready groups, {Skipped} untracked requests.");
+        Console.WriteLine($"{Routes.Count} routes, {ready} ready groups, {Paths.Count} directory profiles, {Skipped} untracked requests.");
         foreach (var (route, state) in Routes.OrderByDescending(x => x.Value.Requests).Take(10))
             Console.WriteLine($"{route}  {state.Requests} requests  {string.Join(", ", state.Responses.Select(p => $"{p.Key} {p.Value}"))}");
-        if (ready == 0)
+        if (ready == 0 && Paths.Count == 0)
         {
-            Console.WriteLine($"See {Inventory}. No policy changed. Need {EndpointBaseline.Minimum} samples in one route group.");
+            Console.WriteLine($"See {Inventory}. No policy changed. Need {EndpointBaseline.Minimum} samples in one route group or file directory.");
             return;
         }
         Save(Proposal, bytes);
@@ -63,6 +65,7 @@ internal sealed class Learning(string origin, string grouping)
             json.WriteStartObject();
             json.WriteString("origin", origin);
             json.WriteString("grouping", grouping);
+            Paths.Write(json);
             json.WriteStartObject("requestsPerSecond");
             json.WriteNumber("perIp", Limits.PerIp);
             json.WriteNumber("perEndpoint", Limits.PerEndpoint);
@@ -144,7 +147,8 @@ internal sealed class Learning(string origin, string grouping)
         var root = data.RootElement;
         if (!root.TryGetProperty("routes", out var routes))
             throw new FormatException("Run learn again to discover the application's routes.");
-        CheckNames(root, "origin", "grouping", "requestsPerSecond", "routes", "untrackedRequests");
+        CheckNames(root, "origin", "grouping", "requestsPerSecond", "routes", "untrackedRequests", "probes", "directories");
+        Paths.Read(root);
         if (root.GetProperty("origin").GetString() != origin || root.GetProperty("grouping").GetString() != grouping)
             throw new FormatException("Origin or grouping differs from the learning run.");
         var rates = root.GetProperty("requestsPerSecond");
@@ -220,8 +224,8 @@ internal sealed class Learning(string origin, string grouping)
                 else _protectedPaths.Add(PathOf(route.Name));
             }
         }
-        if (ready == 0) throw new FormatException("No reviewed baselines.");
-        Console.WriteLine($"{Routes.Count} routes, {ready} active baselines.");
+        if (ready == 0 && Paths.Count == 0) throw new FormatException("No reviewed baselines.");
+        Console.WriteLine($"{Routes.Count} routes, {ready} active baselines, {Paths.Count} directory profiles.");
         Console.WriteLine($"{path} SHA-256 {digest}");
         if (!approve) return;
         if (File.Exists(Approved))
@@ -264,8 +268,10 @@ internal sealed class Learning(string origin, string grouping)
         {
             if (before != after) Console.WriteLine($"Review {label}: {before} -> {after}");
         }
-        foreach (var field in new[] { "origin", "grouping" })
+        foreach (var field in new[] { "origin", "grouping", "probes" })
             Change(field, Value(previous, field), Value(proposal, field));
+        if (Value(previous, "directories") != Value(proposal, "directories"))
+            Console.WriteLine("Review changed directory profiles and extension blocking settings.");
         foreach (var field in new[] { "perIp", "perEndpoint", "global" })
             Change(field, Value(previous.GetProperty("requestsPerSecond"), field), Value(proposal.GetProperty("requestsPerSecond"), field));
         if (!previous.TryGetProperty("routes", out var oldRoutes))
@@ -306,12 +312,12 @@ internal sealed class Learning(string origin, string grouping)
             if (!oldRoutes.TryGetProperty(route.Name, out _)) Console.WriteLine($"New route: {route.Name}");
     }
 
-    private static void CheckNames(JsonElement obj, params string[] names)
+    internal static void CheckNames(JsonElement obj, params string[] names)
     {
         foreach (var property in obj.EnumerateObject())
             if (!names.Contains(property.Name)) throw new FormatException("Unrecognised policy field. Check the proposal.");
     }
 
-    private static int Positive(JsonElement item, string key) =>
+    internal static int Positive(JsonElement item, string key) =>
         item.GetProperty(key).GetInt32() is > 0 and var n ? n : throw new FormatException($"{key} must be positive.");
 }

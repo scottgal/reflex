@@ -121,6 +121,9 @@ def rates(folder, policy):
                 assert get(path, 'another-visit')[0] == expected
             if key == 'perEndpoint':
                 assert get('/calendar')[0] == 200
+            if mode == 'enable' and key == 'perIp':
+                time.sleep(1.1)
+                assert get(path, 'after-window')[0] == 200
         finally:
             process.terminate()
             output, _ = process.communicate(timeout=5)
@@ -130,10 +133,11 @@ def rates(folder, policy):
             assert 'busiest endpoint 9' in output and '1 endpoint (503)' in output
             assert 'Preview concurrency limits: 429: 0, 503: 0.' in output
             continue
-        total = 3 if key == 'perEndpoint' else 2
+        peak = 3 if key == 'perEndpoint' else 2
+        total = peak + int(mode == 'enable' and key == 'perIp')
         label = 'Would refuse' if mode == 'observe' else 'Refused'
         assert f'{label} 1 of {total} requests.' in output, output
-        assert f'global {total}/' in output, output
+        assert f'global {peak}/' in output, output
         if mode == 'observe':
             assert 'IP 2/1' in output
             assert 'Preview rate limits: 1 IP' in output
