@@ -6,6 +6,8 @@ Reflex is a small experimental NativeAOT reverse proxy. Point it at an HTTP appl
 
 It runs locally with one upstream. No route list, application changes, database or specific session cookie required. [Read the limits of the experiment](SECURITY.md) before using real traffic.
 
+[![GNU AGPLv3 only](https://img.shields.io/badge/license-AGPLv3-blue.svg)](LICENSE)
+
 ## Try it
 
 With .NET 10 and the NativeAOT build tools installed, run these commands in the repository root.
@@ -206,3 +208,9 @@ python3 tests/proxy.py src/Reflex.Proxy/bin/native/reflex-proxy --bdf
 The optional test links [Stylo.Bot’s BdfRunner](https://github.com/scottgal/stylobot/blob/041a5df26b3f2eab189828a58d6d1101f1d3c78f/src/Mostlylucid.BotDetection/Behavioral/BdfRunner.cs) and its models from that checkout. No Stylo.Bot dependency ships with the proxy. [The local scenario](tests/Bdf/booking.bdf.json) uses the runner’s phase format. The separate Stylo.Bot dashboard replay format with a top-level `requests` array is incompatible.
 
 Three sequential GETs run against the loopback proxy at each stage. The harness holds requests open at a synthetic origin to create overlap. It checks both HTTP status and how many requests actually arrived. Observation should forward every request. With enforcement on, expect 200 when quiet, 429 for a visit above its peak under pressure, 503 for a fresh visit at capacity and 200 again after release. This tests admission and recovery. It does not establish human or machine classification accuracy.
+
+## Licence
+
+Reflex is licensed under the [GNU Affero General Public License, version 3 only](LICENSE) (`AGPL-3.0-only`).
+
+The bundled crawler user-agent examples retain their [MIT licence and attribution](fixtures/crawler-user-agents.LICENSE).
