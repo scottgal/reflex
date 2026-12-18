@@ -111,6 +111,20 @@ With this setting Reflex accepts only `enable` and checks the exact bytes it loa
 - Set `REFLEX_TRUST_INGRESS=1` only in an isolated integration where the upstream caller overwrites `X-Reflex-Visit` and `X-Reflex-Workflow` and overwrites or removes `X-Reflex-Client-IP`. The workflow is a short app-defined label. It takes precedence over cookie grouping. The proxy cannot authenticate these headers.
 - Clients sharing a socket IP share an IP budget. An absent or invalid trusted IP falls back to the socket address. Reflex strips these internal headers before forwarding.
 
+### Learning route transitions
+
+With either visit option above, run learning against representative journeys. Look for `transitions` in the proposal. Each row counts a normalised source and target in one workflow group, before any page family aliases. The default IP mode skips this entirely. Existing policies without this field still work.
+
+For example, if all 20 observed departures from the shelf went to a detail page, a new direct link to a download page produces this shutdown report in preview or enforcement.
+
+    Review transition [all]: GET /shelf -> GET /download/{id} (0 of 20 reviewed departures, 1 this run).
+
+Only previously unseen pairs with at least 20 sampled departures from that source in that group qualify. A visit may contribute more than once. Check for new shortcuts, caching and changes to the UI. These observations never trigger refusals or update the reviewed counts. Only the first ten distinct examples have separate counters per run.
+
+Reflex pairs completed 2xx HTML and JSON steps. A successful intervening resource such as CSS carries the previous route forward. A failed, refused or untracked step with the same visit key breaks the chain. A request arriving before the preceding one finishes has no completed predecessor to use. Requests without a key are invisible to the sequence tracker.
+
+At most 1,024 visit entries are held in memory. They expire after 15 minutes between arrivals and disappear on restart. Learning freezes transition counts at 1,024 distinct pairs and reports the limit. Check coverage before approving. SQLite retains the learning counts across runs. A new learning sample starts with `learn --fresh`.
+
 ### Check it locally
 
 ```bash
@@ -146,6 +160,7 @@ Apple Silicon, .NET 10.0.16, Release NativeAOT. Sizes are for the executable alo
 | Request variance checks and durable SQLite state | 11,273,808 |
 | Exact status counts and per-operation temporary blocks | 11,356,896 |
 | Directory profiles and probe rules | 11,373,472 |
+| Visit transition learning and review | 11,456,352 |
 
 For a diagnostics build, add `-p:EventSourceSupport=true -p:MetricsSupport=true` to the publish command. For a size breakdown add `-p:IlcGenerateMapFile=true` and inspect `reflex-proxy.map.xml` under `obj/Release`. Symbols that name YARP account for about 146 KB in the final map. Shared framework code and inlined code cannot be attributed by that count.
 
@@ -193,7 +208,7 @@ Keep the working directory across deployments. If you mount the JSON files read-
 
 | File | Restored on startup |
 |---|---|
-| `reflex.db` in the state directory (default current directory) | Learning samples, partially discovered route families, response counts, request formats, size samples and the rolling distribution of successful bursts |
+| `reflex.db` in the state directory (default current directory) | Learning samples, aggregate route transitions, partially discovered route families, response counts, request formats, size samples and the rolling distribution of successful bursts |
 | `reflex.proposed.json` | Proposed rules for preview |
 | `reflex.json` | Approved rules for enforcement |
 

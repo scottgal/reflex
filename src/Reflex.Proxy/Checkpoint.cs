@@ -3,18 +3,21 @@ using Reflex;
 
 // Only completed peaks and observations cross the process boundary. Never restore
 // open connections, active requests, per-second budgets or policy settings from SQLite.
-internal sealed record Checkpoint(long Skipped, SavedRoute[] Routes, FailureSnapshot? Failures)
+internal sealed record Checkpoint(long Skipped, SavedRoute[] Routes, FailureSnapshot? Failures,
+    Transitions.Pair[]? Pairs)
 {
     public static Checkpoint Capture(Learning policy, bool learning)
     {
         var routes = policy.Routes.Concat(policy.Candidates)
             .Select(pair => SavedRoute.Capture(pair.Key, pair.Value, learning)).ToArray();
-        return new(policy.Skipped, routes, policy.Failures.Capture(DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
+        return new(policy.Skipped, routes, policy.Failures.Capture(DateTimeOffset.UtcNow.ToUnixTimeSeconds()),
+            learning ? policy.Sequences.Snapshot() : null);
     }
 
     public void Restore(Learning policy, bool learning)
     {
         if (!learning && Failures != null) policy.Failures.Restore(Failures, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        if (learning && Pairs != null) policy.Sequences.Restore(Pairs);
         if (learning) policy.Skipped = Skipped;
         foreach (var route in Routes) route.Restore(policy, learning);
     }

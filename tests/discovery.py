@@ -1,4 +1,4 @@
-"""Black-box discovery through the published proxy, with no route list or visit cookie."""
+"""Black-box discovery through the published proxy, with and without visit grouping."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.client import HTTPConnection
@@ -56,11 +56,13 @@ class Site(BaseHTTPRequestHandler):
         pass
 
 
-def request(path, method='GET', host=None, body=None, media=None, client=None, retry=None):
+def request(path, method='GET', host=None, body=None, media=None, client=None, retry=None, visit=None, workflow='reader'):
     conn = HTTPConnection('127.0.0.1', 8090, timeout=4)
     headers = {'X-Forwarded-For': '192.0.2.1', 'X-Reflex-Visit': 'private', 'Forwarded': 'for=example'}
     if client is not None:
         headers.update({'X-Reflex-Client-IP': client, 'X-Reflex-Workflow': 'sign-in'})
+    if visit is not None:
+        headers.update({'Cookie': f'visit={visit}', 'X-Reflex-Visit': visit, 'X-Reflex-Workflow': workflow})
     if host:
         headers['Host'] = host
     if media:
@@ -142,6 +144,7 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Site) as site, tempfile.TemporaryDire
     database = root / 'reflex.db'
     assert all(value not in database.read_bytes() for value in (b'secret', b'private', b'192.0.2.1'))
     raw = proposal.read_text()
+    assert 'transitions' not in json.loads(raw)  # never infer a visit from an IP
     assert 'secret' not in raw and 'private' not in raw
     data = json.loads(raw)
     routes = data['routes']
@@ -406,5 +409,73 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Site) as site, tempfile.TemporaryDire
         assert request('/.env.local', client=b) == 403
         assert request('/ok', client=b) == 429
         assert request('/ok', client=a) == 200
+    # Same endpoints, same counts and responses. Only the order changes.
+    del env['REFLEX_TRUST_INGRESS']
+    env['REFLEX_VISIT_COOKIE'] = 'visit'
+    for batch in range(2):
+        with running('learn'):
+            for i in range(10):
+                visit = f'customer-private-{i + 10*batch}'
+                for path in ('/shelf', '/bundle', f'/data/{i}', f'/download/{i}'):
+                    assert request(path, visit=visit) == 200
+    data = json.loads(proposal.read_text())
+    assert 'customer-private-' not in proposal.read_text()
+    assert data['transitions'] == [
+        dict(group='all', source='GET /shelf', target='GET /data/{id}', count=20),
+        dict(group='all', source='GET /data/{id}', target='GET /download/{id}', count=20)]
+    command('approve', hashlib.sha256(proposal.read_bytes()).hexdigest())
+    for mode in ('observe', 'enable'):
+        with running(mode) as normal:
+            for path in ('/shelf', '/data/77', '/download/77'):
+                assert request(path, visit='ordinary') == 200
+            assert request('/shelf', visit='separate-a') == 200
+            assert request('/download/55', visit='separate-b') == 200
+            assert request('/shelf', visit='gap') == 200
+            assert request('/data/2?failed', visit='gap') == 404
+            assert request('/download/2', visit='gap') == 200
+            assert request('/shelf', visit='outside') == request('/unknown', visit='outside') == 200
+            assert request('/download/1', visit='outside') == 200
+        assert 'Review transition' not in normal[0]
+        with running(mode) as changed:
+            for path in ('/shelf', '/download/77', '/data/77'):
+                assert request(path, visit='changed') == 200
+        assert 'Review transition [all]: GET /shelf -> GET /download/{id} (0 of 20 reviewed departures' in changed[0]
+        assert changed[0].count('Review transition') == 1
+    with running('observe') as overlapping:
+        # Match the changed visit above, then check that a late shelf response
+        # cannot overwrite the newer download and create a second shelf departure.
+        for key, last in [('tabs', '/data/77'), ('late', '/download/3')]:
+            release.clear()
+            with ThreadPoolExecutor(1) as pool:
+                held = pool.submit(request, '/shelf?hold', visit=key)
+                try:
+                    assert arrived.acquire(timeout=3)
+                    assert request('/download/77', visit=key) == 200
+                finally:
+                    release.set()
+                assert held.result() == 200
+                assert request(last, visit=key) == 200
+    assert 'Review transition' not in overlapping[0]
+    assert approved.read_bytes() == proposal.read_bytes()
+    data['transitions'][0]['count'] = 19
+    proposal.write_text(json.dumps(data))
+    with running('observe') as sparse:
+        assert request('/shelf', visit='few') == request('/download/3', visit='few') == 200
+    assert 'Review transition' not in sparse[0]
+    data['transitions'].append(data['transitions'][0])
+    proposal.write_text(json.dumps(data))
+    assert 'duplicate transition' in command('approve', expected=2)
+    del env['REFLEX_VISIT_COOKIE']
+    env['REFLEX_TRUST_INGRESS'] = '1'
+    data['grouping'] = 'ingress'
+    data['transitions'] = [dict(group='reader', source='GET /shelf', target='GET /data/{id}', count=20)]
+    proposal.write_text(json.dumps(data))
+    with running('observe') as grouped:
+        for first, second in [('reader', 'editor'), ('editor', 'reader'), ('editor', 'editor'), ('reader', 'reader')]:
+            key = first + second
+            assert request('/shelf', visit=key, workflow=first) == 200
+            assert request('/download/5', visit=key, workflow=second) == 200
+    assert 'Review transition [reader]: GET /shelf -> GET /download/{id} (0 of 20 reviewed departures, 1 this run)' in grouped[0]
+    assert grouped[0].count('Review transition') == 1
     site.shutdown()
 print('Passed independent discovery, policy isolation, forwarding and startup checks.')

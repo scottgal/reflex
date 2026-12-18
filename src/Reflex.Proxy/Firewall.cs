@@ -54,6 +54,8 @@ internal sealed partial class Firewall(Learning policy, bool learning, bool enab
             address = ip;
             identified = true;
         }
+        var identity = Identify(request, address);
+        Transitions.Step? step = null;
         RouteState? state = null;
         lock (gate)
         {
@@ -66,6 +68,7 @@ internal sealed partial class Firewall(Learning policy, bool learning, bool enab
                     newRoutes[route] = n + 1;
             }
             else state.Requests++;
+            if (!byIp) step = policy.Sequences.Begin(identity.Key, identity.Group, state != null, learning);
         }
         var hit = rates.Check(address, route, state?.Rate);
         if (hit != RateLimitHit.None)
@@ -155,7 +158,6 @@ internal sealed partial class Firewall(Learning policy, bool learning, bool enab
         var label = "";
         if (state != null)
         {
-            var identity = Identify(request, address);
             var key = identity.Key;
             label = identity.Group;
             lock (gate)
@@ -218,6 +220,8 @@ internal sealed partial class Firewall(Learning policy, bool learning, bool enab
                 lock (gate)
                 {
                     var success = forwarded && context.Response.StatusCode is >= 200 and < 300;
+                    if (step != null && success && (learning || admitted))
+                        policy.Sequences.Complete(step, normalized!, kind, learning);
                     if (learning && success)
                     {
                         state.Request.Record(format, declaredBytes);

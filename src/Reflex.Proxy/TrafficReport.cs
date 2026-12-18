@@ -38,6 +38,7 @@ internal sealed partial class Firewall
         if (reports > 10) Console.WriteLine($"{reports - 10} more changes.");
         foreach (var (name, count) in newRoutes.OrderByDescending(x => x.Value).Take(5))
             Console.WriteLine($"Outside policy: {name} ({count}).");
+        policy.Sequences.Report(learning);
         if (learning) return;
         Console.WriteLine($"Temporary bans: {banned} {(enabled ? "blocked" : "would block")} (429), {untrackedFailures} failures outside tracking capacity.");
         Console.WriteLine($"{(enabled ? "Actual" : "Preview")} concurrency limits: 429: {deferred}, 503: {capacity}. Outside inventory: {policy.Skipped}.");

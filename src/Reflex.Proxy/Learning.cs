@@ -13,6 +13,7 @@ internal sealed class Learning(string origin, string grouping)
     private readonly HashSet<string> _protectedPaths = new();
     public RateLimits Limits = new();
     public long Skipped;
+    public readonly Transitions Sequences = new(TimeProvider.System);
     public readonly PathRules Paths = new();
     public readonly FailureTracker Failures = new();
     public string PolicyDigest { get; private set; } = "";
@@ -66,6 +67,7 @@ internal sealed class Learning(string origin, string grouping)
             json.WriteString("origin", origin);
             json.WriteString("grouping", grouping);
             Paths.Write(json);
+            Sequences.Write(json);
             json.WriteStartObject("requestsPerSecond");
             json.WriteNumber("perIp", Limits.PerIp);
             json.WriteNumber("perEndpoint", Limits.PerEndpoint);
@@ -147,7 +149,7 @@ internal sealed class Learning(string origin, string grouping)
         var root = data.RootElement;
         if (!root.TryGetProperty("routes", out var routes))
             throw new FormatException("Run learn again to discover the application's routes.");
-        CheckNames(root, "origin", "grouping", "requestsPerSecond", "routes", "untrackedRequests", "probes", "directories");
+        CheckNames(root, "origin", "grouping", "requestsPerSecond", "routes", "untrackedRequests", "probes", "directories", "transitions");
         Paths.Read(root);
         if (root.GetProperty("origin").GetString() != origin || root.GetProperty("grouping").GetString() != grouping)
             throw new FormatException("Origin or grouping differs from the learning run.");
@@ -224,6 +226,7 @@ internal sealed class Learning(string origin, string grouping)
                 else _protectedPaths.Add(PathOf(route.Name));
             }
         }
+        Sequences.Read(root, grouping, this);
         if (ready == 0 && Paths.Count == 0) throw new FormatException("No reviewed baselines.");
         Console.WriteLine($"{Routes.Count} routes, {ready} active baselines, {Paths.Count} directory profiles.");
         Console.WriteLine($"{path} SHA-256 {digest}");
@@ -270,6 +273,8 @@ internal sealed class Learning(string origin, string grouping)
         }
         foreach (var field in new[] { "origin", "grouping", "probes" })
             Change(field, Value(previous, field), Value(proposal, field));
+        if (Value(previous, "transitions") != Value(proposal, "transitions"))
+            Console.WriteLine("Review changed route transitions.");
         if (Value(previous, "directories") != Value(proposal, "directories"))
             Console.WriteLine("Review changed directory profiles and extension blocking settings.");
         foreach (var field in new[] { "perIp", "perEndpoint", "global" })
